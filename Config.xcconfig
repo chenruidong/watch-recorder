@@ -1,0 +1,8 @@
+// Shared Xcode build configuration for WatchRecorder (iOS + watchOS + macOS).
+// Copy local.xcconfig.example to local.xcconfig (gitignored) to set your
+// Apple Developer Team ID and bundle identifier prefix.
+
+BUNDLE_ID_PREFIX = com.example
+DEVELOPMENT_TEAM =
+
+#include? "local.xcconfig"

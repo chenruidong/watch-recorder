@@ -1,0 +1,22 @@
+# Local signing & device overrides (never commit personal IDs)
+local.xcconfig
+.env.local
+
+# Xcode / Swift build artifacts
+build/
+**/build/
+DerivedData/
+**/DerivedData/
+.build/
+**/.build/
+*.xcuserdata/
+**/xcuserdata/
+*.xcscmblueprint
+.DS_Store
+
+# Locally built/downloaded third-party ASR frameworks & model weights
+# Rebuild/download via tools/build_tinyasr.sh
+Vendor/
+
+# Local thread-handoff link
+.threads

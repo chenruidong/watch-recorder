@@ -1,0 +1,27 @@
+WatchRecorder
+Copyright 2026 Ruidong Chen
+
+This product is licensed under the Apache License, Version 2.0.
+It integrates or optionally invokes the following third-party open-source
+software and speech models (which are fetched/built locally via
+`tools/build_tinyasr.sh` or installed separately by the user):
+
+--------------------------------------------------------------------------------
+1. tinyasr & Quantized INT4 Zipformer / tinylid / tinypar Models
+   Project: https://github.com/dkaraush/tinyasr
+   Models:  https://huggingface.co/TelegramMessenger/TinyASR
+   License: Apache License 2.0
+   Dataset Attribution (per upstream tinyasr README):
+     Models were trained primarily on YODAS v3 (ESPnet,
+     https://huggingface.co/datasets/espnet/yodas3), licensed under
+     Creative Commons Attribution 3.0 (CC BY 3.0).
+
+2. Silero VAD (`silero_vad.onnx`, used by tinyasr / tinylid)
+   Project: https://github.com/snakers4/silero-vad
+   License: MIT License
+
+3. whisper.cpp & Whisper Models (optional local macOS CLI backend; not bundled)
+   Project: https://github.com/ggml-org/whisper.cpp
+   Models:  OpenAI Whisper (https://github.com/openai/whisper)
+   License: MIT License
+--------------------------------------------------------------------------------
