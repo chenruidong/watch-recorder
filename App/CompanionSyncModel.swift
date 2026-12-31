@@ -49,6 +49,11 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
         return "\(bundleID).transcribe"
     }
 
+    public static var backgroundMacSyncTaskIdentifier: String {
+        let bundleID = Bundle.main.bundleIdentifier ?? "com.example.WatchRecorder"
+        return "\(bundleID).macsync"
+    }
+
     @Published public var settings: RecorderSettings {
         didSet {
             RecorderSettingsStore.save(settings)
@@ -70,6 +75,7 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
     @Published public private(set) var relayQueueBytes: Int64 = 0
     @Published public private(set) var isTestingConnection: Bool = false
     @Published public private(set) var isRelaying: Bool = false
+    @Published public private(set) var isPhoneCharging: Bool = false
     @Published public private(set) var isTranscribingOnPhone: Bool = false
     @Published public private(set) var phoneTranscriptionProgress: [UUID: PhoneTranscriptionProgress] = [:]
     @Published public private(set) var statusBanner: String = "Local-only mode active"
@@ -104,7 +110,20 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
     private var prioritizedPhoneConversationID: UUID?
     private var pendingLanguageOverrides: [UUID: PhoneTranscriptionLanguageOverride] = [:]
     private var memoryWarningObserver: NSObjectProtocol?
+    private var batteryStateObserver: NSObjectProtocol?
+    private var pendingAutoUploadToMacRequested: Bool = false
+    private var pendingIncludeUnreviewedUpload: Bool = false
     private static let watchStatusDefaultsKey = "WatchRecorder.LastWatchStatus.v1"
+
+    /// True whenever either iPhone or Apple Watch is plugged in / charging.
+    public var isAnyDeviceCharging: Bool {
+        isPhoneCharging || (watchStatus?.isCharging == true)
+    }
+
+    /// True when iPhone should automatically upload all pending Watch clips to Mac over Wi-Fi / Tailscale.
+    public var shouldAutoUploadAllToMac: Bool {
+        settings.autoSyncWhileCharging && isAnyDeviceCharging
+    }
 
     public var phoneUnreviewedCount: Int {
         phoneConversations.filter { $0.reviewStatus == .unreviewed }.count
@@ -145,13 +164,17 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
         reconcileOrphanedSegmentsIntoPhoneLibrary()
         refreshRelayStats()
         installMemoryWarningObserver()
+        installBatteryStateObserver()
+        updatePhoneChargingState(autoTrigger: false)
         startBonjour()
         activateWatchConnectivity()
 
         if phonePendingTranscriptionCount > 0 && OnDeviceTinyASRService.isAvailable {
             Task { await transcribePendingPhoneConversations(isBackground: false) }
         }
-        if phoneKeptWaitingCount > 0 {
+        if shouldAutoUploadAllToMac && !phoneConversations.isEmpty {
+            Task { await uploadPhoneConversationsToMac(includeUnreviewed: true) }
+        } else if phoneKeptWaitingCount > 0 {
             Task { await relayPendingToMac() }
         }
         if settings.isSyncConfigured {
@@ -163,6 +186,34 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
         browser.stop()
         if let obs = memoryWarningObserver {
             NotificationCenter.default.removeObserver(obs)
+        }
+        if let obs = batteryStateObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
+
+    public func updatePhoneChargingState(autoTrigger: Bool = true) {
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        let state = UIDevice.current.batteryState
+        let nowCharging = (state == .charging || state == .full)
+        let becameCharging = !isPhoneCharging && nowCharging
+        isPhoneCharging = nowCharging
+        if autoTrigger && becameCharging && settings.autoSyncWhileCharging && !phoneConversations.isEmpty {
+            store.appendDiagnostic("iPhone charging detected — auto-uploading \(phoneConversations.count) conversation(s) to Mac")
+            Task { await uploadPhoneConversationsToMac(includeUnreviewed: true) }
+        }
+    }
+
+    private func installBatteryStateObserver() {
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        batteryStateObserver = NotificationCenter.default.addObserver(
+            forName: UIDevice.batteryStateDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.updatePhoneChargingState(autoTrigger: true)
+            }
         }
     }
 
@@ -225,9 +276,21 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
         }
     }
 
-    /// Uploads on-demand Kept on-iPhone conversations to the Mac over local Wi-Fi / Tailscale.
+    /// Uploads pending conversations to Mac over local Wi-Fi / Tailscale:
+    /// - Uploads all conversations when Watch or iPhone is charging (or requested on demand).
+    /// - Otherwise uploads Kept conversations only so unreviewed clips stay on iPhone for triage.
     public func relayPendingToMac() async {
-        await uploadKeptPhoneConversationsToMac()
+        await uploadPhoneConversationsToMac(includeUnreviewed: shouldAutoUploadAllToMac || pendingAutoUploadToMacRequested)
+    }
+
+    /// On-demand user action: uploads all conversations currently on iPhone to Mac over Wi-Fi / Tailscale,
+    /// and asks Watch to forward any remaining Watch clips straight through to Mac as well.
+    public func uploadAllPhoneConversationsToMac() async {
+        pendingAutoUploadToMacRequested = true
+        if (watchStatus?.pendingSegmentCount ?? 0) > 0 {
+            requestWatchSync(to: .mac)
+        }
+        await uploadPhoneConversationsToMac(includeUnreviewed: true)
     }
 
     // MARK: - On-iPhone Local Triage (`tinyasr`) & Selective Upload to Mac
@@ -287,74 +350,167 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
         statusBanner = "Deleted recording on iPhone"
     }
 
-    /// Uploads all Kept On-iPhone conversations to Mac with SHA-256 verification,
-    /// removing local iPhone copies once Mac confirms receipt.
+    /// Uploads all Kept On-iPhone conversations to Mac with SHA-256 verification.
     public func uploadKeptPhoneConversationsToMac() async {
+        await uploadPhoneConversationsToMac(includeUnreviewed: false)
+    }
+
+    /// Uploads On-iPhone conversations to Mac over local Wi-Fi / Tailscale with SHA-256 verification,
+    /// safely coexisting with concurrent Watch -> iPhone delivery and local `tinyasr` transcription.
+    /// - When `includeUnreviewed == true` (Watch charging, iPhone charging, or user tapped "Send All to Mac"),
+    ///   uploads all pending conversations on iPhone.
+    /// - When `includeUnreviewed == false`, uploads only conversations marked `.kept`.
+    public func uploadPhoneConversationsToMac(includeUnreviewed: Bool) async {
+        if includeUnreviewed {
+            pendingIncludeUnreviewedUpload = true
+        }
         guard !isRelaying else { return }
-        let keptList = phoneConversations.filter { $0.reviewStatus == .kept }
-        guard !keptList.isEmpty else { return }
+
+        let initialIncludeAll = includeUnreviewed || pendingIncludeUnreviewedUpload || shouldAutoUploadAllToMac || pendingAutoUploadToMacRequested
+        let hasWork = phoneConversations.contains { initialIncludeAll || $0.reviewStatus == .kept }
+        guard hasWork else {
+            pendingIncludeUnreviewedUpload = false
+            return
+        }
         guard settings.isSyncConfigured else {
-            statusBanner = "\(keptList.count) kept clip(s) waiting — configure Mac pairing in Setup"
+            let count = phoneConversations.filter { initialIncludeAll || $0.reviewStatus == .kept }.count
+            statusBanner = "\(count) conversation\(count == 1 ? "" : "s") waiting — configure Mac pairing in Setup"
+            pendingIncludeUnreviewedUpload = false
             return
         }
 
-        let bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "WatchRecorderUploadKeptToMac") {}
+        let stopSignal = TranscriptionStopSignal()
+        let bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "WatchRecorderUploadToMac") { [weak self] in
+            stopSignal.trigger()
+            Task { @MainActor [weak self] in
+                self?.scheduleBackgroundMacSyncTask()
+            }
+        }
         isRelaying = true
         defer {
             isRelaying = false
+            pendingIncludeUnreviewedUpload = false
             refreshRelayStats()
             if bgTaskID != .invalid {
                 UIApplication.shared.endBackgroundTask(bgTaskID)
             }
         }
 
-        guard let target = await resolveMacTarget() else {
-            statusBanner = "\(keptList.count) kept conversation\(keptList.count == 1 ? "" : "s") waiting for Mac on Wi-Fi / Tailscale"
-            return
-        }
-
         var uploadedConversations = 0
         var uploadedSegments = 0
-        for conv in keptList {
-            var allSegmentsAccepted = true
-            for seg in conv.segments {
-                let url = localAudioURL(for: seg)
-                guard FileManager.default.fileExists(atPath: url.path) else {
-                    store.removeSegment(id: seg.id)
-                    continue
+        var targetName = connectedMacName ?? "Mac"
+        var hadFailure = false
+
+        // Drain loop: re-check after each pass so clips arriving mid-upload from Watch are never stranded.
+        while !stopSignal.isStopped {
+            let uploadAll = includeUnreviewed || pendingIncludeUnreviewedUpload || shouldAutoUploadAllToMac || pendingAutoUploadToMacRequested
+            let candidates = phoneConversations
+                .filter { uploadAll || $0.reviewStatus == .kept }
+                .sorted { $0.startedAt < $1.startedAt }
+            guard !candidates.isEmpty else { break }
+
+            guard let target = await resolveMacTarget() else {
+                hadFailure = true
+                statusBanner = "\(candidates.count) conversation\(candidates.count == 1 ? "" : "s") on iPhone waiting for Mac (Wi-Fi / Tailscale)"
+                store.appendDiagnostic("iPhone->Mac paused: Mac unreachable (\(candidates.count) conversation(s) waiting)")
+                scheduleBackgroundMacSyncTask()
+                break
+            }
+            targetName = target.name
+            statusBanner = "Sending \(candidates.count) conversation\(candidates.count == 1 ? "" : "s") → \(target.name)…"
+
+            var madeProgress = false
+            for conv in candidates {
+                if stopSignal.isStopped { break }
+                var uploadedSegIDs: Set<UUID> = []
+                var allSegmentsAccepted = true
+
+                for seg in conv.segments {
+                    if stopSignal.isStopped {
+                        allSegmentsAccepted = false
+                        break
+                    }
+                    let url = localAudioURL(for: seg)
+                    guard FileManager.default.fileExists(atPath: url.path) else {
+                        store.removeSegment(id: seg.id)
+                        uploadedSegIDs.insert(seg.id)
+                        continue
+                    }
+                    do {
+                        _ = try await client.uploadSegment(
+                            audioURL: url,
+                            metadata: seg,
+                            host: target.host,
+                            port: target.port,
+                            pairingToken: settings.pairingToken
+                        )
+                        uploadedSegIDs.insert(seg.id)
+                        uploadedSegments += 1
+                        madeProgress = true
+                        store.appendDiagnostic("Sent clip \(seg.id.uuidString.prefix(8)) -> \(target.host):\(target.port)")
+                    } catch {
+                        allSegmentsAccepted = false
+                        hadFailure = true
+                        cachedReachableMac = nil
+                        statusBanner = "Mac upload paused: \(error.localizedDescription)"
+                        store.appendDiagnostic("iPhone->Mac upload failed: \(error.localizedDescription)")
+                        scheduleBackgroundMacSyncTask()
+                        break
+                    }
                 }
-                do {
-                    _ = try await client.uploadSegment(
-                        audioURL: url,
-                        metadata: seg,
-                        host: target.host,
-                        port: target.port,
-                        pairingToken: settings.pairingToken
-                    )
-                    store.removeSegment(id: seg.id)
-                    try? FileManager.default.removeItem(at: url)
-                    uploadedSegments += 1
-                    store.appendDiagnostic("Sent kept segment \(seg.id.uuidString.prefix(8)) -> \(target.host):\(target.port)")
-                } catch {
-                    allSegmentsAccepted = false
-                    cachedReachableMac = nil
-                    statusBanner = "Mac upload paused: \(error.localizedDescription)"
-                    store.appendDiagnostic("Kept upload failed: \(error.localizedDescription)")
+
+                // Clean up only the segments whose SHA-256 receipts were confirmed by Mac.
+                // Re-fetch live conversation in case Watch delivered a new segment mid-upload.
+                if !uploadedSegIDs.isEmpty {
+                    if let liveIdx = phoneConversations.firstIndex(where: { $0.id == conv.id }) {
+                        let remainingSegs = phoneConversations[liveIdx].segments.filter { !uploadedSegIDs.contains($0.id) }
+                        if remainingSegs.isEmpty {
+                            if activeTranscriptionConversationID == conv.id {
+                                currentSegmentStopSignal?.trigger()
+                            }
+                            if prioritizedPhoneConversationID == conv.id {
+                                prioritizedPhoneConversationID = nil
+                            }
+                            pendingLanguageOverrides.removeValue(forKey: conv.id)
+                            phoneTranscriptionProgress.removeValue(forKey: conv.id)
+                            phoneConversations.remove(at: liveIdx)
+                            uploadedConversations += 1
+                        } else {
+                            phoneConversations[liveIdx].segments = remainingSegs
+                            phoneConversations[liveIdx].utterances.removeAll { uploadedSegIDs.contains($0.segmentID) }
+                            phoneConversations[liveIdx].transcribedSegmentIDs.subtract(uploadedSegIDs)
+                            phoneConversations[liveIdx].updatedAt = Date()
+                        }
+                    }
+                    for seg in conv.segments where uploadedSegIDs.contains(seg.id) {
+                        let url = localAudioURL(for: seg)
+                        store.removeSegment(id: seg.id)
+                        try? FileManager.default.removeItem(at: url)
+                    }
+                    savePhoneLibrary()
+                    refreshRelayStats()
+                }
+
+                if !allSegmentsAccepted {
                     break
                 }
             }
-            if allSegmentsAccepted {
-                phoneConversations.removeAll { $0.id == conv.id }
-                savePhoneLibrary()
-                uploadedConversations += 1
-                refreshRelayStats()
-            } else {
+
+            if hadFailure || !madeProgress {
                 break
             }
         }
 
-        if uploadedConversations > 0 {
-            statusBanner = "Sent \(uploadedConversations) kept conversation\(uploadedConversations == 1 ? "" : "s") (\(uploadedSegments) clip\(uploadedSegments == 1 ? "" : "s")) to \(target.name) for Whisper"
+        if phoneConversations.isEmpty {
+            pendingAutoUploadToMacRequested = false
+        } else if stopSignal.isStopped || hadFailure {
+            scheduleBackgroundMacSyncTask()
+        }
+
+        if uploadedSegments > 0 {
+            let convWord = uploadedConversations == 1 ? "conversation" : "conversations"
+            let clipWord = uploadedSegments == 1 ? "clip" : "clips"
+            statusBanner = "Sent \(uploadedConversations) \(convWord) (\(uploadedSegments) \(clipWord)) to \(targetName)"
             await refreshConversations()
         }
     }
@@ -457,10 +613,11 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
     }
 
     /// Called when the app moves to `.background`: switches subsequent segments to low-RAM background mode
-    /// and schedules a `BGProcessingTask` fallback if work remains.
+    /// and schedules background transcription + Mac sync tasks if work remains.
     public func handleDidEnterBackground() {
         transcriptionDesiredBackground = true
         scheduleBackgroundTranscriptionTask()
+        scheduleBackgroundMacSyncTask()
     }
 
     /// Prioritizes a specific On-iPhone conversation (e.g. when the user opens it in `TranscriptDetailView`),
@@ -776,6 +933,17 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
         try? BGTaskScheduler.shared.submit(request)
     }
 
+    public func scheduleBackgroundMacSyncTask() {
+        guard settings.isSyncConfigured else { return }
+        let hasWork = phoneKeptWaitingCount > 0
+            || ((shouldAutoUploadAllToMac || pendingAutoUploadToMacRequested) && !phoneConversations.isEmpty)
+        guard hasWork else { return }
+        let request = BGProcessingTaskRequest(identifier: Self.backgroundMacSyncTaskIdentifier)
+        request.requiresNetworkConnectivity = true
+        request.requiresExternalPower = false
+        try? BGTaskScheduler.shared.submit(request)
+    }
+
     public func handleBackgroundProcessingTask(_ task: BGProcessingTask) {
         let stopSignal = TranscriptionStopSignal()
         task.expirationHandler = { [weak self] in
@@ -787,14 +955,37 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
         }
         Task { @MainActor in
             await self.transcribePendingPhoneConversations(isBackground: true, externalStopSignal: stopSignal)
-            if !stopSignal.isStopped && self.phoneKeptWaitingCount > 0 {
-                await self.uploadKeptPhoneConversationsToMac()
+            if !stopSignal.isStopped {
+                let uploadAll = self.shouldAutoUploadAllToMac || self.pendingAutoUploadToMacRequested
+                if uploadAll || self.phoneKeptWaitingCount > 0 {
+                    await self.uploadPhoneConversationsToMac(includeUnreviewed: uploadAll)
+                }
             }
             task.setTaskCompleted(success: !stopSignal.isStopped)
         }
     }
 
-    private func ingestSegmentIntoPhoneTriage(_ metadata: AudioSegmentMetadata) {
+    public func handleBackgroundMacSyncTask(_ task: BGProcessingTask) {
+        let stopSignal = TranscriptionStopSignal()
+        task.expirationHandler = { [weak self] in
+            stopSignal.trigger()
+            Task { @MainActor [weak self] in
+                self?.scheduleBackgroundMacSyncTask()
+            }
+        }
+        Task { @MainActor in
+            self.updatePhoneChargingState(autoTrigger: false)
+            let uploadAll = self.shouldAutoUploadAllToMac || self.pendingAutoUploadToMacRequested
+            await self.uploadPhoneConversationsToMac(includeUnreviewed: uploadAll)
+            task.setTaskCompleted(success: !stopSignal.isStopped)
+        }
+    }
+
+    private func ingestSegmentIntoPhoneTriage(
+        _ metadata: AudioSegmentMetadata,
+        watchCharging: Bool = false,
+        autoUploadToMac: Bool = false
+    ) {
         let wasActiveID = activeTranscriptionConversationID
         let (convID, isNew) = ConversationOrganizer.ingestSegment(
             metadata,
@@ -812,9 +1003,19 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
         }
         savePhoneLibrary()
         refreshRelayStats()
+
+        updatePhoneChargingState(autoTrigger: false)
+        if autoUploadToMac {
+            pendingAutoUploadToMacRequested = true
+        }
+        let shouldUploadNow = autoUploadToMac
+            || (settings.autoSyncWhileCharging && (watchCharging || isPhoneCharging || watchStatus?.isCharging == true))
+
+        let inBackground = UIApplication.shared.applicationState != .active
         if isNew {
-            let inBackground = UIApplication.shared.applicationState != .active
-            statusBanner = "Received clip from Watch — transcribing on iPhone"
+            statusBanner = shouldUploadNow
+                ? "Received clip from Watch — uploading to Mac"
+                : "Received clip from Watch — transcribing on iPhone"
             if inBackground {
                 scheduleBackgroundTranscriptionTask()
             }
@@ -822,6 +1023,15 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
                 Task {
                     await transcribePendingPhoneConversations(isBackground: inBackground)
                 }
+            }
+        }
+
+        if shouldUploadNow && !phoneConversations.isEmpty {
+            if inBackground {
+                scheduleBackgroundMacSyncTask()
+            }
+            Task {
+                await uploadPhoneConversationsToMac(includeUnreviewed: true)
             }
         }
     }
@@ -1156,9 +1366,17 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
         requestWatchSync(to: .mac)
     }
 
-    /// Asks the Watch to sync its queued recordings immediately either directly to Mac (`mac`)
-    /// or to iPhone for local `tinyasr` transcription (`phone`).
+    /// Asks the Watch to transfer its queued recordings to iPhone immediately.
+    /// When `target == .mac`, iPhone also immediately forwards both existing iPhone clips and
+    /// incoming Watch clips straight to Mac over local Wi-Fi / Tailscale.
     public func requestWatchSync(to target: WatchSyncRequestTarget) {
+        if target == .mac {
+            pendingAutoUploadToMacRequested = true
+            if !phoneConversations.isEmpty {
+                Task { await uploadPhoneConversationsToMac(includeUnreviewed: true) }
+            }
+        }
+
         guard WCSession.isSupported() else { return }
         let session = WCSession.default
         guard session.activationState == .activated else {
@@ -1168,11 +1386,11 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
         guard !isRequestingWatchSync else { return }
 
         let command = (target == .mac) ? "syncToMac" : "syncToPhone"
-        let label = (target == .mac) ? "Mac" : "iPhone"
+        let label = (target == .mac) ? "iPhone → Mac" : "iPhone"
 
         if session.isReachable {
             isRequestingWatchSync = true
-            statusBanner = "Asking Watch to sync to \(label)…"
+            statusBanner = "Asking Watch to send to \(label)…"
             session.sendMessage(
                 ["command": command],
                 replyHandler: { [weak self] reply in
@@ -1181,6 +1399,7 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
                         self.isRequestingWatchSync = false
                         self.applyWatchStatusPayload(reply)
                         if target == .mac {
+                            await self.uploadPhoneConversationsToMac(includeUnreviewed: true)
                             await self.refreshConversations()
                         }
                     }
@@ -1300,8 +1519,16 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
         if let current = watchStatus, incoming.updatedAt < current.updatedAt {
             return
         }
+        let wasCharging = watchStatus?.isCharging ?? false
         watchStatus = incoming
         Self.saveCachedWatchStatus(incoming)
+
+        if incoming.isCharging && settings.autoSyncWhileCharging && !phoneConversations.isEmpty {
+            if !wasCharging {
+                store.appendDiagnostic("Watch charging status received — uploading \(phoneConversations.count) conversation(s) from iPhone -> Mac")
+            }
+            Task { await self.uploadPhoneConversationsToMac(includeUnreviewed: true) }
+        }
     }
 
     private static func loadCachedWatchStatus() -> WatchStatusSnapshot? {
@@ -1385,14 +1612,20 @@ extension CompanionSyncModel: WCSessionDelegate {
             store.appendDiagnostic("Received WatchConnectivity file with missing/invalid metadata")
             return
         }
+        let watchCharging = (file.metadata?["watchCharging"] as? Bool) ?? false
+        let autoUploadToMac = (file.metadata?["autoUploadToMac"] as? Bool) ?? false
         do {
             try store.saveSegment(audioData: data, metadata: meta)
             var savedMeta = meta
             savedMeta.fileSizeBytes = Int64(data.count)
             savedMeta.sha256 = LocalNetworkPolicy.sha256Hex(of: data)
-            store.appendDiagnostic("Received clip \(meta.id.uuidString.prefix(8)) (\(data.count) bytes) from Apple Watch")
+            store.appendDiagnostic("Received clip \(meta.id.uuidString.prefix(8)) (\(data.count) bytes) from Apple Watch (watchCharging=\(watchCharging), autoMac=\(autoUploadToMac))")
             Task { @MainActor in
-                self.ingestSegmentIntoPhoneTriage(savedMeta)
+                self.ingestSegmentIntoPhoneTriage(
+                    savedMeta,
+                    watchCharging: watchCharging,
+                    autoUploadToMac: autoUploadToMac
+                )
             }
         } catch {
             store.appendDiagnostic("Relay save failed: \(error.localizedDescription)")

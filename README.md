@@ -12,11 +12,12 @@
     1. *Stage 1*: RMS dBFS + adaptive ambient noise floor exits immediately on silence/hum without running FFT.
     2. *Stage 2*: Real FFT speech-band energy ratio (180–3400 Hz), Wiener spectral flatness (rejects broadband noise and pure tones), and Zero-Crossing Rate.
     3. *Pre-roll + Hangover*: Buffers 2.5 s of pre-roll PCM in RAM and only wakes hardware AAC encoding when sustained clear speech is confirmed; holds an 8 s hangover through pauses and rolls over every 15 minutes.
-  - **Resilient Interruption Recovery & Low-Power Status Mirroring**: Automatically retries audio session resumption after calls/Siri with exponential backoff, mirrors discrete Watch state to iPhone via throttled `WCSession.updateApplicationContext`, supports remote long-press Start/Stop from iPhone, and paces WatchConnectivity transfers 3 files at a time with automatic stall recovery.
-- **Tier 2 — On-iPhone Instant Local Triage (`App/`, powered by `tinyasr`)**:
-  - Receives clips locally from Apple Watch over peer-to-peer `WatchConnectivity` and transcribes them **100% offline on iPhone** using quantized INT4 Zipformer models (`tinyasr` + `tinylid` + Silero VAD + `tinypar`), running automatically in the background (`beginBackgroundTask` + `BGProcessingTask`) or immediately on tap.
+  - **Resilient Interruption Recovery & Background Watch → iPhone Transfer**: Automatically retries audio session resumption after calls/Siri with exponential backoff, mirrors discrete Watch state to iPhone via throttled `WCSession.updateApplicationContext`, supports remote long-press Start/Stop from iPhone, and hands every finalized clip immediately to watchOS's OS-managed `WCSession.transferFile` queue (backed by `.backgroundTask(.watchConnectivity)` and `.appRefresh`) so transfers finish even while the Watch screen is off and locked.
+- **Tier 2 — On-iPhone Instant Local Triage & Mac Sync (`App/`, powered by `tinyasr`)**:
+  - Receives all clips locally from Apple Watch over peer-to-peer `WatchConnectivity` (works anywhere, even while traveling when Watch cannot join Tailscale) and transcribes them **100% offline on iPhone** using quantized INT4 Zipformer models (`tinyasr` + `tinylid` + Silero VAD + `tinypar`), running automatically in the background (`beginBackgroundTask` + `BGProcessingTask`) or immediately on tap.
   - Keeps peak background memory low (~130 MiB) by loading at most one language model at a time and unloading weights immediately after draining the queue or on memory warnings.
-  - Review right on iPhone: **Delete** irrelevant recordings permanently on iPhone (never sent to Mac), or tap **Keep for Mac** to upload kept audio over local Wi-Fi / Tailscale with SHA-256 verification.
+  - Review right on iPhone: **Delete** irrelevant recordings permanently on iPhone (never sent to Mac), or tap **Send to Mac** / **Send All to Mac** on demand.
+  - Whenever **Watch or iPhone is charging**, iPhone automatically uploads pending recordings to your Mac over local Wi-Fi or **Tailscale** (including from the background via `beginBackgroundTask` + `BGProcessingTask`) with SHA-256 verification and zero conflict with on-iPhone transcription.
   - Also reads your Mac library over local Wi-Fi / Tailscale so you can search, play audio, Keep, or permanently Delete Mac recordings from iPhone.
 - **Tier 3 — Local Mac Archive & High-Accuracy Serial Transcription (`MacApp/`)**:
   - Pure `Network.framework` (`NWListener`) local HTTP server advertising `_watchrecorder._tcp` over Bonjour with pairing-token auth and SHA-256 verified ingest.
@@ -68,8 +69,8 @@
 2. Copy the **Pairing Token** (and note your Mac's `.local` hostname or LAN/Tailscale IP).
 3. Open **WatchRecorder** on iPhone → **Setup**, select your discovered Mac, paste the Pairing Token, and tap **Push to Watch**.
 4. Start monitoring on Apple Watch (or hold the Watch Status card on iPhone):
-   - **On the charger**: Apple Watch uploads directly to your Mac over local Wi-Fi (cancelling any redundant iPhone transfers, and falling back to iPhone only if your Mac is offline).
-   - **Off charger / on demand**: Sync clips to your iPhone for instant offline `tinyasr` transcription (Delete noise on iPhone, or tap **Send to Mac** on demand for full Mac Whisper transcription), or trigger **Transfer Watch → Mac** directly from the iPhone Watch Status card.
+   - **Watch → iPhone (always, background-safe)**: Apple Watch automatically hands every clip to `WCSession.transferFile`, transferring in the background even when locked. iPhone transcribes incoming clips locally with `tinyasr` for immediate triage.
+   - **iPhone → Mac (Wi-Fi or Tailscale)**: Delete noise right on iPhone, tap **Send to Mac** / **Send All to Mac** on demand, or simply plug in your Watch or iPhone — iPhone automatically uploads pending recordings to your Mac over local Wi-Fi or Tailscale (works at home and while traveling).
 
 ## License & Third-Party Credits
 

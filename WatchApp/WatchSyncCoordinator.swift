@@ -3,46 +3,40 @@ import WatchKit
 import WatchConnectivity
 import Combine
 
-public enum WatchSyncDestination: String, Sendable {
-    /// Upload directly from Watch -> Mac over local Wi-Fi / Tailscale (fallback to iPhone only if Mac unreachable).
-    case macFirst
-    /// Transfer from Watch -> iPhone via paced WatchConnectivity for instant on-iPhone `tinyasr` transcription.
-    case phoneOnly
-}
-
-/// Handles zero-cloud Watch sync:
-/// - Whenever charging (or on-demand Transfer to Mac): uploads directly Watch -> Mac over fast local Wi-Fi / Tailscale,
-///   cancelling any redundant WatchConnectivity transfers for uploaded clips so the two paths never conflict.
-/// - Off charger / on-demand Sync to iPhone (or fallback if Mac unreachable): streams clips 3-at-a-time via
-///   WatchConnectivity to iPhone for instant on-iPhone `tinyasr` transcription.
+/// Handles zero-cloud Apple Watch -> iPhone sync via OS-managed `WCSession.transferFile`:
+/// - Apple Watch does not support native Tailscale/VPN tunnels when traveling, so Watch ALWAYS
+///   transfers clips directly to the paired iPhone over local Bluetooth / Wi-Fi Direct.
+/// - `WCSession.transferFile` runs inside watchOS `wcsessiond` even when the Watch screen is off
+///   and locked. By queueing each finalized clip immediately while the audio session is awake and
+///   keeping a healthy OS-managed queue (up to 16 off-charger / 32 on-charger) backed by
+///   `.backgroundTask(.watchConnectivity)`, transfers complete reliably without unlocking the Watch.
+/// - iPhone (which is on local Wi-Fi or Tailscale) transcribes incoming clips locally with `tinyasr`
+///   and takes full charge of uploading to Mac whenever Watch/iPhone is charging or on demand.
 @MainActor
 public final class WatchSyncCoordinator: NSObject, ObservableObject {
     @Published public private(set) var isSyncing: Bool = false
     @Published public private(set) var isCharging: Bool = false
-    @Published public private(set) var discoveredMacs: [DiscoveredMacServer] = []
     @Published public private(set) var lastSyncDate: Date?
-    @Published public private(set) var syncStatusMessage: String = "Waiting for charger"
+    @Published public private(set) var syncStatusMessage: String = "Transfers automatically → iPhone"
     @Published public private(set) var syncedSegmentsCount: Int = 0
     @Published public private(set) var inFlightRelayCount: Int = 0
 
     private let store: LocalSegmentStore
-    private let client = LocalSyncClient(timeout: 20, allowsCellularAccess: true)
-    private let browser = LocalMacBrowser()
     private weak var recorder: WatchAudioRecorder?
     private var batteryCheckTimer: Timer?
     private var batteryStateObserver: NSObjectProtocol?
     private var inFlightRelayIDs: Set<UUID> = []
-    private var lastRelayProgressAt: Date = .distantPast
     private var isHandlingCharger: Bool = false
+    private var autoUploadToMacRequested: Bool = false
     private var statusPublishPolicy = WatchStatusPublishPolicy()
     private var lastHandledSyncRequestID: Double = 0
     private var lastHandledControlRequestID: Double = 0
     private var pendingRemoteStartExpiry: Date?
 
-    /// Apple's WatchConnectivity daemon stalls when dozens of files are queued at once.
-    /// Keeping a small sliding window (3 in flight) keeps transfers fast and responsive.
-    private static let maxConcurrentRelayTransfers = 3
-    private static let relayStallTimeoutSeconds: TimeInterval = 90
+    /// Healthy OS-managed `WCSession.transferFile` batch size so `wcsessiond` keeps transferring
+    /// continuously while the Watch screen is off/locked without waiting for frequent app wakes.
+    private static let maxConcurrentTransfersOffCharger = 16
+    private static let maxConcurrentTransfersOnCharger = 32
 
     public init(store: LocalSegmentStore, recorder: WatchAudioRecorder) {
         self.store = store
@@ -52,10 +46,8 @@ public final class WatchSyncCoordinator: NSObject, ObservableObject {
         WKInterfaceDevice.current().isBatteryMonitoringEnabled = true
         updateChargingState(autoTrigger: false)
         activateWatchConnectivity()
-        setupBrowserCallbacks()
         startChargingObserver()
 
-        // Wire recorder events directly to charger sync and low-power iPhone status mirroring.
         recorder.onSegmentFinalized = { [weak self] _ in
             Task { @MainActor [weak self] in
                 await self?.handleNewSegmentSaved()
@@ -83,7 +75,6 @@ public final class WatchSyncCoordinator: NSObject, ObservableObject {
         if let obs = batteryStateObserver {
             NotificationCenter.default.removeObserver(obs)
         }
-        browser.stop()
     }
 
     public func updateChargingState(autoTrigger: Bool = true) {
@@ -96,8 +87,8 @@ public final class WatchSyncCoordinator: NSObject, ObservableObject {
 
         if autoTrigger && becameCharging {
             Task { await handleChargerConnected() }
-        } else if !nowCharging && !isSyncing {
-            syncStatusMessage = "Syncs automatically on charger"
+        } else if !nowCharging && !isSyncing && store.pendingSegments().isEmpty {
+            syncStatusMessage = lastSyncDate == nil ? "Transfers automatically → iPhone" : "All clips sent to iPhone"
         }
 
         if chargingChanged {
@@ -106,185 +97,234 @@ public final class WatchSyncCoordinator: NSObject, ObservableObject {
     }
 
     /// Called immediately when the Watch is placed on the charger (even while monitoring in background).
+    /// Finalizes any open recording, notifies iPhone (`isCharging = true`) so iPhone starts uploading
+    /// to Mac over Wi-Fi / Tailscale, and enqueues all remaining Watch clips into `wcsessiond`.
     public func handleChargerConnected() async {
         guard !isHandlingCharger else { return }
         isHandlingCharger = true
         defer { isHandlingCharger = false }
 
         isCharging = true
-        syncStatusMessage = "On charger — syncing to Mac"
         store.appendDiagnostic("Charger connected (state=\(WKInterfaceDevice.current().batteryState.rawValue))")
         scheduleNextNighttimeRefresh()
 
-        guard recorder?.settings.autoSyncWhileCharging == true else { return }
+        let autoSyncMac = (recorder?.settings.autoSyncWhileCharging == true)
+        if autoSyncMac {
+            autoUploadToMacRequested = true
+        }
 
         let wasActive = (recorder?.state.isActive == true)
-        if wasActive {
-            // Finalize any open conversation FIRST, keeping AVAudioSession active until
-            // upload or WatchConnectivity handoff finishes so watchOS doesn't suspend mid-sync.
+        if wasActive && autoSyncMac {
             recorder?.finalizePendingSegmentKeepSessionAwake()
         }
 
-        await syncNow(destination: .macFirst, triggeredByCharger: true)
+        // Notify iPhone immediately that Watch is charging so iPhone uploads any clips it already has to Mac.
+        publishWatchStatusIfNeeded(reason: .chargingChanged)
 
-        if wasActive {
-            // Now that sync/handoff is finished or queued, release the microphone & audio session for charging.
+        let pending = store.pendingSegments()
+        if !pending.isEmpty {
+            enqueuePendingTransfersToPhone(forceReset: false, autoUploadToMac: autoSyncMac)
+        } else {
+            syncStatusMessage = lastSyncDate == nil ? "Charging · 0 clips on Watch" : "All clips sent to iPhone"
+        }
+
+        if wasActive && autoSyncMac {
             recorder?.stopMonitoring(reason: .manualStop)
         }
     }
 
+    /// Called the instant a speech segment finishes writing on Watch (while the audio background session
+    /// is already awake). Hands the segment to `wcsessiond` immediately so it transfers in the background
+    /// even after the Watch screen locks.
     public func handleNewSegmentSaved() async {
         updateChargingState(autoTrigger: false)
         scheduleNextNighttimeRefresh()
-        publishWatchStatusIfNeeded(reason: .segmentSaved)
         if isCharging && recorder?.settings.autoSyncWhileCharging == true {
             await handleChargerConnected()
+        } else {
+            enqueuePendingTransfersToPhone(forceReset: false, autoUploadToMac: false)
+            publishWatchStatusIfNeeded(reason: .segmentSaved)
         }
     }
 
-    /// Runs a local sync pass:
-    /// - `.macFirst` (always used on charger & on-demand Transfer to Mac): uploads Watch -> Mac over Wi-Fi first,
-    ///   cancelling any matching in-flight WatchConnectivity transfers; falls back to Watch -> iPhone if Mac is unreachable.
-    /// - `.phoneOnly` (used off-charger or on-demand Sync to iPhone): streams clips 3-at-a-time to iPhone for `tinyasr`.
-    public func syncNow(
-        destination: WatchSyncDestination? = nil,
-        triggeredByCharger: Bool = false
-    ) async {
+    /// Triggered manually from Watch Page 2 or remotely from iPhone.
+    public func syncNow(forceReset: Bool = false, requestMacUploadOnPhone: Bool = false) async {
         guard !isSyncing else { return }
 
-        // If the user triggers Sync Now manually while a conversation is open, finalize it first.
-        if !triggeredByCharger, case .recordingConversation = recorder?.state {
+        if case .recordingConversation = recorder?.state {
             recorder?.stopMonitoring(reason: .manualStop)
+        }
+
+        if requestMacUploadOnPhone {
+            autoUploadToMacRequested = true
         }
 
         let pending = store.pendingSegments()
         guard !pending.isEmpty else {
-            syncStatusMessage = "All conversations synced"
+            autoUploadToMacRequested = false
+            syncStatusMessage = "All clips sent to iPhone"
             recorder?.refreshQueueStats()
+            publishWatchStatusIfNeeded(reason: .syncFinished)
             return
         }
-
-        guard let settings = recorder?.settings else { return }
-        let resolvedDestination: WatchSyncDestination = destination ?? ((triggeredByCharger || isCharging) ? .macFirst : .phoneOnly)
 
         isSyncing = true
         defer {
             isSyncing = false
-            browser.stop()
             recorder?.refreshQueueStats()
         }
 
-        if resolvedDestination == .phoneOnly {
-            if WCSession.isSupported(), WCSession.default.activationState == .activated {
-                let queued = pumpPhoneRelayQueue(pending: pending, forceResetStalled: !triggeredByCharger)
-                let totalPending = store.pendingSegments().count
-                if queued > 0 {
-                    syncStatusMessage = "Sending to iPhone (\(inFlightRelayCount) active, \(totalPending) left)"
-                    store.appendDiagnostic("Paced Watch->iPhone queued \(queued) clip(s) (\(inFlightRelayCount) active, \(totalPending) pending)")
-                    publishWatchStatusIfNeeded(reason: .syncFinished)
-                } else if inFlightRelayCount > 0 {
-                    syncStatusMessage = "Sending to iPhone (\(inFlightRelayCount) active, \(totalPending) left)"
-                } else {
-                    syncStatusMessage = "iPhone WatchConnectivity unavailable"
-                }
-            } else {
-                syncStatusMessage = "iPhone not connected"
-            }
-            return
-        }
-
-        // `.macFirst`: Watch -> Mac direct over local Wi-Fi / Tailscale whenever on charger or requested on demand.
-        if settings.isSyncConfigured {
-            syncStatusMessage = "Finding Mac on local Wi-Fi…"
-            store.appendDiagnostic("Watch->Mac sync started: \(pending.count) clip(s), charging=\(isCharging), host=\(settings.macHost), fallbacks=\(settings.macFallbackHosts.joined(separator: ","))")
-            if let target = await resolveTargetMac(settings: settings, allowBonjourFallback: true) {
-                store.appendDiagnostic("Resolved Mac at \(target.host):\(target.port) (\(target.name))")
-                var uploaded = 0
-                for segment in pending {
-                    let audioURL = store.baseDirectory.appendingPathComponent(segment.fileName)
-                    guard FileManager.default.fileExists(atPath: audioURL.path) else {
-                        store.removeSegment(id: segment.id)
-                        cancelInFlightPhoneTransfer(for: segment.id)
-                        continue
-                    }
-                    syncStatusMessage = "Syncing \(uploaded + 1)/\(pending.count) to Mac…"
-                    do {
-                        _ = try await client.uploadSegment(
-                            audioURL: audioURL,
-                            metadata: segment,
-                            host: target.host,
-                            port: target.port,
-                            pairingToken: settings.pairingToken
-                        )
-                        // Verified SHA-256 receipt confirmed — delete Watch copy and cancel any overlapping iPhone transfer.
-                        store.removeSegment(id: segment.id)
-                        try? FileManager.default.removeItem(at: audioURL)
-                        cancelInFlightPhoneTransfer(for: segment.id)
-                        uploaded += 1
-                        syncedSegmentsCount += 1
-                        recorder?.refreshQueueStats()
-                        store.appendDiagnostic("Uploaded & verified segment \(segment.id.uuidString.prefix(8)) -> Mac")
-                    } catch {
-                        syncStatusMessage = error.localizedDescription
-                        store.appendDiagnostic("Watch->Mac upload failed: \(error.localizedDescription)")
-                        break
-                    }
-                }
-                if uploaded > 0 {
-                    lastSyncDate = Date()
-                    WKInterfaceDevice.current().play(.success)
-                    let remaining = store.pendingSegments().count
-                    syncStatusMessage = remaining == 0
-                        ? "Synced \(uploaded) clip\(uploaded == 1 ? "" : "s") to Mac"
-                        : "Synced \(uploaded) to Mac, \(remaining) left"
-                    publishWatchStatusIfNeeded(reason: .syncFinished)
-                    return
-                }
-            }
-        } else {
-            store.appendDiagnostic("Watch->Mac skipped: pairing token not configured; trying iPhone")
-        }
-
-        // Fallback to paced Watch -> iPhone transfer if Mac isn't reachable right now (e.g. charging away from home).
-        if settings.allowPhoneRelayFallback,
-           WCSession.isSupported(),
-           WCSession.default.activationState == .activated {
-            let remaining = store.pendingSegments()
-            let queued = pumpPhoneRelayQueue(pending: remaining, forceResetStalled: !triggeredByCharger)
-            if queued > 0 {
-                syncStatusMessage = "Mac offline · sending to iPhone (\(inFlightRelayCount) active, \(remaining.count) left)"
-                store.appendDiagnostic("Mac unreachable; fell back to Watch->iPhone (\(queued) queued)")
-                publishWatchStatusIfNeeded(reason: .syncFinished)
-                return
-            } else if inFlightRelayCount > 0 {
-                syncStatusMessage = "Mac offline · sending to iPhone (\(inFlightRelayCount) active)"
-                return
-            }
-        }
-
-        if triggeredByCharger {
-            syncStatusMessage = "Mac not reachable on Wi-Fi yet"
-            scheduleNextNighttimeRefresh()
-        } else {
-            syncStatusMessage = settings.isSyncConfigured ? "Mac not found on local Wi-Fi" : "Set pairing code on iPhone"
+        let queued = enqueuePendingTransfersToPhone(
+            forceReset: forceReset,
+            autoUploadToMac: requestMacUploadOnPhone || (isCharging && recorder?.settings.autoSyncWhileCharging == true)
+        )
+        if queued > 0 || inFlightRelayCount > 0 {
+            publishWatchStatusIfNeeded(reason: .syncFinished)
         }
     }
 
+    /// Feeds pending Watch segments into watchOS `WCSession.transferFile` (deduplicated by `segmentID`).
+    /// Never cancels active OS transfers unless `forceReset == true` or a transfer references a deleted file.
+    @discardableResult
+    public func enqueuePendingTransfersToPhone(
+        forceReset: Bool = false,
+        autoUploadToMac: Bool = false
+    ) -> Int {
+        guard WCSession.isSupported() else {
+            syncStatusMessage = "WatchConnectivity unsupported"
+            return 0
+        }
+        let session = WCSession.default
+        guard session.activationState == .activated else {
+            syncStatusMessage = "Waiting for iPhone connection"
+            return 0
+        }
+
+        let pending = store.pendingSegments()
+        let pendingIDs = Set(pending.map(\.id))
+        let outstanding = session.outstandingFileTransfers
+
+        if forceReset && !outstanding.isEmpty {
+            for transfer in outstanding {
+                transfer.cancel()
+            }
+            inFlightRelayIDs.removeAll()
+            inFlightRelayCount = 0
+            store.appendDiagnostic("User reset \(outstanding.count) Watch->iPhone transfer(s); re-queueing")
+        } else {
+            var liveIDs: Set<UUID> = []
+            for transfer in outstanding {
+                guard let segIDStr = transfer.file.metadata?["segmentID"] as? String,
+                      let segID = UUID(uuidString: segIDStr) else {
+                    continue
+                }
+                if pendingIDs.contains(segID) {
+                    liveIDs.insert(segID)
+                } else {
+                    // Clean up orphaned transfer whose clip was already removed.
+                    transfer.cancel()
+                }
+            }
+            inFlightRelayIDs = liveIDs
+            inFlightRelayCount = liveIDs.count
+        }
+
+        guard !pending.isEmpty else {
+            autoUploadToMacRequested = false
+            syncStatusMessage = "All clips sent to iPhone"
+            return 0
+        }
+
+        let maxInFlight = isCharging ? Self.maxConcurrentTransfersOnCharger : Self.maxConcurrentTransfersOffCharger
+        let slotsAvailable = max(0, maxInFlight - inFlightRelayIDs.count)
+        let shouldFlagMacUpload = autoUploadToMac || autoUploadToMacRequested || (isCharging && recorder?.settings.autoSyncWhileCharging == true)
+
+        var queued = 0
+        if slotsAvailable > 0 {
+            for segment in pending {
+                guard queued < slotsAvailable else { break }
+                guard !inFlightRelayIDs.contains(segment.id) else { continue }
+                let url = store.baseDirectory.appendingPathComponent(segment.fileName)
+                guard FileManager.default.fileExists(atPath: url.path),
+                      let encodedMeta = try? SyncProtocol.encodeMetadataHeader(segment) else {
+                    continue
+                }
+                inFlightRelayIDs.insert(segment.id)
+                session.transferFile(url, metadata: [
+                    "segmentID": segment.id.uuidString,
+                    "metadataBase64": encodedMeta,
+                    "watchCharging": isCharging,
+                    "autoUploadToMac": shouldFlagMacUpload
+                ])
+                queued += 1
+            }
+        }
+
+        inFlightRelayCount = inFlightRelayIDs.count
+        if queued > 0 {
+            store.appendDiagnostic("Queued \(queued) clip(s) -> iPhone (\(inFlightRelayCount) active, \(pending.count) total, charging=\(isCharging), autoMac=\(shouldFlagMacUpload))")
+        }
+
+        if inFlightRelayCount > 0 {
+            syncStatusMessage = "Sending \(inFlightRelayCount) of \(pending.count) → iPhone"
+        } else {
+            syncStatusMessage = "\(pending.count) clip\(pending.count == 1 ? "" : "s") waiting for iPhone"
+        }
+        return queued
+    }
+
+    /// Background `.appRefresh` handler: updates charging state and ensures all pending clips
+    /// are handed to `wcsessiond` even if Watch was placed on the charger while screen was off.
     public func handleBackgroundRefresh() async {
         updateChargingState(autoTrigger: false)
         let pendingCount = store.pendingSegments().count
         store.appendDiagnostic("Background refresh wake: charging=\(isCharging) pending=\(pendingCount)")
-        if isCharging && recorder?.settings.autoSyncWhileCharging == true && pendingCount > 0 {
+        if isCharging && recorder?.settings.autoSyncWhileCharging == true {
             await handleChargerConnected()
+        } else if pendingCount > 0 {
+            enqueuePendingTransfersToPhone(forceReset: false, autoUploadToMac: false)
+            publishWatchStatusIfNeeded(reason: .periodicHeartbeat)
         } else {
             publishWatchStatusIfNeeded(reason: .periodicHeartbeat)
         }
         scheduleNextNighttimeRefresh()
     }
 
+    /// Background `.watchConnectivity` handler: keeps the Watch app alive briefly while `wcsessiond`
+    /// delivers completed `didFinish fileTransfer` and `didReceiveApplicationContext` callbacks
+    /// in the background (screen off/locked), then refills the OS transfer queue for any remaining clips.
+    public func handleWatchConnectivityBackgroundTask() async {
+        updateChargingState(autoTrigger: false)
+        store.appendDiagnostic("WatchConnectivity background wake: charging=\(isCharging) pending=\(store.pendingSegments().count)")
+
+        if WCSession.isSupported() {
+            let session = WCSession.default
+            if session.activationState != .activated {
+                session.delegate = self
+                session.activate()
+            }
+            // Allow wcsessiond up to ~8s to deliver pending callbacks before watchOS suspends us again.
+            let deadline = Date().addingTimeInterval(8.0)
+            while Date() < deadline {
+                if session.activationState == .activated && !session.hasContentPending {
+                    // Brief settle tick for any MainActor Tasks spawned by delegate callbacks.
+                    try? await Task.sleep(nanoseconds: 200_000_000)
+                    break
+                }
+                try? await Task.sleep(nanoseconds: 150_000_000)
+            }
+        }
+
+        if !store.pendingSegments().isEmpty {
+            let autoMac = autoUploadToMacRequested || (isCharging && recorder?.settings.autoSyncWhileCharging == true)
+            enqueuePendingTransfersToPhone(forceReset: false, autoUploadToMac: autoMac)
+        }
+        publishWatchStatusIfNeeded(reason: .syncFinished)
+        scheduleNextNighttimeRefresh()
+    }
+
     public func scheduleNextNighttimeRefresh() {
         let hasPending = !store.pendingSegments().isEmpty
-        // Check more frequently while charging or when unsynced clips are queued on Watch.
         let interval: TimeInterval
         if isCharging && hasPending {
             interval = 5 * 60
@@ -340,7 +380,7 @@ public final class WatchSyncCoordinator: NSObject, ObservableObject {
             speechSecondsCapturedToday: recorder?.speechSecondsCapturedToday ?? 0,
             isCharging: charging,
             batteryPercent: batteryPercent,
-            isSyncing: isSyncing,
+            isSyncing: isSyncing || inFlightRelayCount > 0,
             lastSyncDate: lastSyncDate,
             syncStatusMessage: syncStatusMessage
         )
@@ -381,14 +421,6 @@ public final class WatchSyncCoordinator: NSObject, ObservableObject {
 
     // MARK: - Private Helpers
 
-    private func setupBrowserCallbacks() {
-        browser.onServersChanged = { [weak self] servers in
-            Task { @MainActor [weak self] in
-                self?.discoveredMacs = servers
-            }
-        }
-    }
-
     private func startChargingObserver() {
         batteryStateObserver = NotificationCenter.default.addObserver(
             forName: Notification.Name("WKInterfaceDeviceBatteryStateDidChangeNotification"),
@@ -404,134 +436,6 @@ public final class WatchSyncCoordinator: NSObject, ObservableObject {
                 self?.updateChargingState(autoTrigger: true)
             }
         }
-    }
-
-    private func resolveTargetMac(settings: RecorderSettings, allowBonjourFallback: Bool = true) async -> DiscoveredMacServer? {
-        // 1. Race configured local Mac host AND known LAN/Tailscale fallback IPs concurrently.
-        //    Use a 6s timeout + allowsCellularAccess (strictly guarded by LocalNetworkPolicy) so Watch Wi-Fi
-        //    or proxied Tailscale has time to wake when placed on the charger.
-        var candidates: [String] = []
-        let primary = settings.macHost.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !primary.isEmpty { candidates.append(primary) }
-        for fb in settings.macFallbackHosts {
-            let cleaned = fb.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !cleaned.isEmpty && !cleaned.hasPrefix("169.254.") && !candidates.contains(cleaned) {
-                candidates.append(cleaned)
-            }
-        }
-
-        let validCandidates = candidates.filter { LocalNetworkPolicy.isLocalOnlyHost($0) }
-        if !validCandidates.isEmpty {
-            let probeClient = LocalSyncClient(timeout: 6.0, allowsCellularAccess: true)
-            let port = settings.macPort
-            let winner: DiscoveredMacServer? = await withTaskGroup(of: DiscoveredMacServer?.self) { group in
-                for host in validCandidates {
-                    group.addTask {
-                        if let health = try? await probeClient.checkHealth(host: host, port: port), health.ok {
-                            return DiscoveredMacServer(name: health.hostName, host: host, port: port)
-                        }
-                        return nil
-                    }
-                }
-                for await result in group {
-                    if let found = result {
-                        group.cancelAll()
-                        return found
-                    }
-                }
-                return nil
-            }
-            if let winner { return winner }
-            store.appendDiagnostic("Direct probes failed (6s) for: \(validCandidates.joined(separator: ", "))")
-        }
-
-        guard allowBonjourFallback else { return nil }
-
-        browser.start()
-        try? await Task.sleep(nanoseconds: 2_500_000_000)
-        let peers = browser.currentServers()
-        let probeClient = LocalSyncClient(timeout: 4.0, allowsCellularAccess: true)
-        for peer in peers {
-            if let health = try? await probeClient.checkHealth(host: peer.host, port: peer.port), health.ok {
-                return peer
-            }
-        }
-        store.appendDiagnostic("No Mac reachable via configured hosts or Bonjour (\(peers.count) peers)")
-        return nil
-    }
-
-    private func cancelInFlightPhoneTransfer(for segmentID: UUID) {
-        inFlightRelayIDs.remove(segmentID)
-        guard WCSession.isSupported(), WCSession.default.activationState == .activated else {
-            inFlightRelayCount = inFlightRelayIDs.count
-            return
-        }
-        for transfer in WCSession.default.outstandingFileTransfers {
-            if (transfer.file.metadata?["segmentID"] as? String) == segmentID.uuidString {
-                transfer.cancel()
-            }
-        }
-        inFlightRelayCount = inFlightRelayIDs.count
-    }
-
-    /// Feeds WatchConnectivity with at most `maxConcurrentRelayTransfers` (3) files at a time.
-    /// Automatically cancels oversized/stalled OS transfer queues so `wcsessiond` never jams.
-    @discardableResult
-    private func pumpPhoneRelayQueue(pending: [AudioSegmentMetadata]? = nil, forceResetStalled: Bool = false) -> Int {
-        guard WCSession.isSupported(), WCSession.default.activationState == .activated else { return 0 }
-        let session = WCSession.default
-        let outstanding = session.outstandingFileTransfers
-        let now = Date()
-
-        let isOversizedBacklog = outstanding.count > Self.maxConcurrentRelayTransfers
-        let isStalled = !outstanding.isEmpty
-            && lastRelayProgressAt != .distantPast
-            && now.timeIntervalSince(lastRelayProgressAt) > Self.relayStallTimeoutSeconds
-
-        if (forceResetStalled && !outstanding.isEmpty) || isOversizedBacklog || isStalled {
-            let reason = isOversizedBacklog ? "oversized backlog (\(outstanding.count))" : (forceResetStalled ? "manual reset" : "stalled >90s")
-            for transfer in outstanding {
-                transfer.cancel()
-            }
-            inFlightRelayIDs.removeAll()
-            inFlightRelayCount = 0
-            lastRelayProgressAt = now
-            store.appendDiagnostic("Cancelled \(outstanding.count) WatchConnectivity transfer(s) (\(reason)); restarting paced queue")
-        } else {
-            let liveIDs: Set<UUID> = Set(
-                outstanding.compactMap { transfer in
-                    (transfer.file.metadata?["segmentID"] as? String).flatMap(UUID.init(uuidString:))
-                }
-            )
-            inFlightRelayIDs = liveIDs
-            inFlightRelayCount = liveIDs.count
-        }
-
-        let slotsAvailable = max(0, Self.maxConcurrentRelayTransfers - inFlightRelayIDs.count)
-        guard slotsAvailable > 0 else { return 0 }
-
-        let candidates = pending ?? store.pendingSegments()
-        var queued = 0
-        for segment in candidates {
-            guard queued < slotsAvailable else { break }
-            guard !inFlightRelayIDs.contains(segment.id) else { continue }
-            let url = store.baseDirectory.appendingPathComponent(segment.fileName)
-            guard FileManager.default.fileExists(atPath: url.path),
-                  let encodedMeta = try? SyncProtocol.encodeMetadataHeader(segment) else {
-                continue
-            }
-            inFlightRelayIDs.insert(segment.id)
-            session.transferFile(url, metadata: [
-                "segmentID": segment.id.uuidString,
-                "metadataBase64": encodedMeta
-            ])
-            queued += 1
-        }
-        if queued > 0 {
-            inFlightRelayCount = inFlightRelayIDs.count
-            lastRelayProgressAt = now
-        }
-        return queued
     }
 
     private func activateWatchConnectivity() {
@@ -550,23 +454,15 @@ extension WatchSyncCoordinator: WCSessionDelegate {
     ) {
         if activationState == .activated {
             let ctx = session.receivedApplicationContext
-            let outstandingCount = session.outstandingFileTransfers.count
             Task { @MainActor in
                 if !ctx.isEmpty {
                     self.applyReceivedContext(ctx)
                 }
                 self.updateChargingState(autoTrigger: false)
-                if self.isCharging && self.recorder?.settings.autoSyncWhileCharging == true && !self.store.pendingSegments().isEmpty {
+                if self.isCharging && self.recorder?.settings.autoSyncWhileCharging == true {
                     await self.handleChargerConnected()
-                } else if outstandingCount > Self.maxConcurrentRelayTransfers {
-                    _ = self.pumpPhoneRelayQueue(forceResetStalled: true)
-                    let rem = self.store.pendingSegments().count
-                    if rem > 0 {
-                        self.syncStatusMessage = "Sending to iPhone (\(self.inFlightRelayCount) active, \(rem) left)"
-                    }
-                } else if outstandingCount > 0 {
-                    self.inFlightRelayCount = outstandingCount
-                    self.lastRelayProgressAt = Date()
+                } else if !self.store.pendingSegments().isEmpty {
+                    self.enqueuePendingTransfersToPhone(forceReset: false, autoUploadToMac: false)
                 }
                 self.publishWatchStatusIfNeeded(reason: .lifecycleTransition)
             }
@@ -597,8 +493,8 @@ extension WatchSyncCoordinator: WCSessionDelegate {
             }
         case "syncNow", "syncToMac":
             Task { @MainActor in
-                self.store.appendDiagnostic("Remote Watch->Mac sync requested from iPhone")
-                await self.syncNow(destination: .macFirst, triggeredByCharger: false)
+                self.store.appendDiagnostic("Remote Watch->iPhone->Mac sync requested from iPhone")
+                await self.syncNow(forceReset: false, requestMacUploadOnPhone: true)
                 let snapshot = self.currentWatchStatusSnapshot()
                 if let data = try? SyncProtocol.makeJSONEncoder().encode(snapshot) {
                     replyHandler(["watchStatusJSON": data])
@@ -609,7 +505,7 @@ extension WatchSyncCoordinator: WCSessionDelegate {
         case "syncToPhone":
             Task { @MainActor in
                 self.store.appendDiagnostic("Remote Watch->iPhone sync requested from iPhone")
-                await self.syncNow(destination: .phoneOnly, triggeredByCharger: false)
+                await self.syncNow(forceReset: false, requestMacUploadOnPhone: false)
                 let snapshot = self.currentWatchStatusSnapshot()
                 if let data = try? SyncProtocol.makeJSONEncoder().encode(snapshot) {
                     replyHandler(["watchStatusJSON": data])
@@ -659,7 +555,6 @@ extension WatchSyncCoordinator: WCSessionDelegate {
     nonisolated public func session(_ session: WCSession, didFinish fileTransfer: WCSessionFileTransfer, error: Error?) {
         let segIDString = fileTransfer.file.metadata?["segmentID"] as? String
         Task { @MainActor in
-            self.lastRelayProgressAt = Date()
             if let segIDString, let segID = UUID(uuidString: segIDString) {
                 self.inFlightRelayIDs.remove(segID)
                 self.inFlightRelayCount = self.inFlightRelayIDs.count
@@ -668,29 +563,22 @@ extension WatchSyncCoordinator: WCSessionDelegate {
                     self.syncedSegmentsCount += 1
                     self.lastSyncDate = Date()
                     self.recorder?.refreshQueueStats()
-                    self.store.appendDiagnostic("WatchConnectivity transfer finished for \(segID.uuidString.prefix(8))")
+                    self.store.appendDiagnostic("Delivered clip \(segID.uuidString.prefix(8)) -> iPhone")
 
-                    // If Watch is now on the charger, switch immediately to fast direct Watch -> Mac Wi-Fi!
                     self.updateChargingState(autoTrigger: false)
                     let remaining = self.store.pendingSegments()
                     if !remaining.isEmpty {
-                        if self.isCharging && self.recorder?.settings.autoSyncWhileCharging == true {
-                            await self.handleChargerConnected()
-                        } else {
-                            _ = self.pumpPhoneRelayQueue(pending: remaining, forceResetStalled: false)
-                            self.syncStatusMessage = "Sent \(self.syncedSegmentsCount) · \(remaining.count) left"
-                        }
+                        let autoMac = self.autoUploadToMacRequested || (self.isCharging && self.recorder?.settings.autoSyncWhileCharging == true)
+                        _ = self.enqueuePendingTransfersToPhone(forceReset: false, autoUploadToMac: autoMac)
+                        self.syncStatusMessage = "Sent \(self.syncedSegmentsCount) → iPhone · \(remaining.count) left"
                     } else {
-                        self.syncStatusMessage = "All clips synced"
+                        self.autoUploadToMacRequested = false
+                        self.syncStatusMessage = "All clips sent to iPhone"
                         WKInterfaceDevice.current().play(.success)
                     }
                     self.publishWatchStatusIfNeeded(reason: .syncFinished)
                 } else {
-                    let nsErr = error! as NSError
-                    // Ignore expected cancellation errors from our own stall-recovery reset.
-                    if !(nsErr.domain == WCErrorDomain && nsErr.code == WCError.Code.transferTimedOut.rawValue) {
-                        self.store.appendDiagnostic("WatchConnectivity transfer error (\(segID.uuidString.prefix(8))): \(error!.localizedDescription)")
-                    }
+                    self.store.appendDiagnostic("Watch->iPhone transfer error (\(segID.uuidString.prefix(8))): \(error!.localizedDescription)")
                 }
             }
         }
@@ -701,8 +589,7 @@ extension WatchSyncCoordinator: WCSessionDelegate {
         if let data = context["settingsJSON"] as? Data,
            let incoming = try? SyncProtocol.makeJSONDecoder().decode(RecorderSettings.self, from: data) {
             recorder?.settings = incoming
-            syncStatusMessage = incoming.isSyncConfigured ? "Paired with Mac" : "Pairing cleared"
-            store.appendDiagnostic("Applied iPhone settings: host=\(incoming.macHost) fallbacks=\(incoming.macFallbackHosts.count)")
+            store.appendDiagnostic("Applied iPhone settings: autoSyncOnCharger=\(incoming.autoSyncWhileCharging)")
         }
 
         updateChargingState(autoTrigger: false)
@@ -711,7 +598,6 @@ extension WatchSyncCoordinator: WCSessionDelegate {
            let ctrlID = context["remoteControlID"] as? Double,
            ctrlID > lastHandledControlRequestID {
             lastHandledControlRequestID = ctrlID
-            // Ignore stale commands older than 5 minutes (e.g. after a reboot).
             let age = Date().timeIntervalSince1970 - ctrlID
             if age < 300 {
                 if cmd == "stop" {
@@ -742,9 +628,9 @@ extension WatchSyncCoordinator: WCSessionDelegate {
             lastHandledSyncRequestID = reqID
             if pendingCount > 0 {
                 let targetStr = (context["syncRequestTarget"] as? String) ?? "mac"
-                let dest: WatchSyncDestination = (targetStr == "phone") ? .phoneOnly : .macFirst
-                store.appendDiagnostic("Handling queued iPhone sync request -> \(dest.rawValue) (\(pendingCount) clip(s))")
-                Task { await syncNow(destination: dest, triggeredByCharger: false) }
+                let autoMac = (targetStr == "mac")
+                store.appendDiagnostic("Handling queued iPhone sync request (autoMac=\(autoMac), \(pendingCount) clip(s))")
+                Task { await syncNow(forceReset: false, requestMacUploadOnPhone: autoMac) }
                 return
             }
         }

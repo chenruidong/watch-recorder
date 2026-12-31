@@ -75,17 +75,21 @@ struct WatchContentView: View {
         .padding(.horizontal, 8)
     }
 
-    // MARK: - Page 2: Nighttime Local Sync
+    // MARK: - Page 2: Background Sync to iPhone
 
     private var syncPage: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Image(systemName: syncCoordinator.isCharging ? "bolt.fill" : "wifi")
+                    Image(systemName: syncCoordinator.isCharging ? "bolt.fill" : "iphone.and.arrow.forward")
                         .foregroundStyle(syncCoordinator.isCharging ? .green : .blue)
-                    Text("Local Mac Sync")
+                    Text("Sync to iPhone")
                         .font(.headline)
                 }
+
+                Text("Watch → iPhone → Mac")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text("\(recorder.pendingSegmentCount) clip\(recorder.pendingSegmentCount == 1 ? "" : "s") on Watch")
@@ -101,36 +105,27 @@ struct WatchContentView: View {
 
                 Button {
                     Task {
-                        let dest: WatchSyncDestination = syncCoordinator.isCharging ? .macFirst : .phoneOnly
-                        await syncCoordinator.syncNow(destination: dest, triggeredByCharger: false)
+                        let shouldReset = syncCoordinator.inFlightRelayCount > 0
+                        await syncCoordinator.syncNow(
+                            forceReset: shouldReset,
+                            requestMacUploadOnPhone: syncCoordinator.isCharging
+                        )
                     }
                 } label: {
                     if syncCoordinator.isSyncing {
                         ProgressView()
-                    } else if syncCoordinator.isCharging {
-                        Label("Sync to Mac", systemImage: "laptopcomputer.and.arrow.down")
                     } else if syncCoordinator.inFlightRelayCount > 0 {
-                        Label("Reset iPhone Sync", systemImage: "arrow.clockwise")
+                        Label("Retry iPhone Sync", systemImage: "arrow.clockwise")
                     } else {
-                        Label("Sync to iPhone", systemImage: "iphone.and.arrow.forward")
+                        Label("Send to iPhone", systemImage: "iphone.and.arrow.forward")
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(syncCoordinator.isCharging ? .green : (syncCoordinator.inFlightRelayCount > 0 ? .orange : .blue))
+                .tint(syncCoordinator.inFlightRelayCount > 0 ? .orange : .blue)
                 .disabled(syncCoordinator.isSyncing || recorder.pendingSegmentCount == 0)
 
-                if !syncCoordinator.isCharging && recorder.pendingSegmentCount > 0 {
-                    Button {
-                        Task { await syncCoordinator.syncNow(destination: .macFirst, triggeredByCharger: false) }
-                    } label: {
-                        Label("Sync to Mac", systemImage: "wifi")
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(syncCoordinator.isSyncing)
-                }
-
                 if let lastSync = syncCoordinator.lastSyncDate {
-                    Text("Last sync \(lastSync, style: .relative) ago")
+                    Text("Last sent to iPhone \(lastSync, style: .relative) ago")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }

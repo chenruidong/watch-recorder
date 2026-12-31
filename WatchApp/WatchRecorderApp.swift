@@ -25,6 +25,8 @@ struct WatchRecorderWatchApp: App {
                     syncCoordinator.scheduleNextNighttimeRefresh()
                     if syncCoordinator.isCharging && recorder.settings.autoSyncWhileCharging {
                         Task { await syncCoordinator.handleChargerConnected() }
+                    } else if recorder.pendingSegmentCount > 0 {
+                        syncCoordinator.enqueuePendingTransfersToPhone()
                     }
                 }
                 .onChange(of: scenePhase) { _, newPhase in
@@ -35,12 +37,17 @@ struct WatchRecorderWatchApp: App {
                         syncCoordinator.publishWatchStatusIfNeeded(reason: .lifecycleTransition)
                         if syncCoordinator.isCharging && recorder.settings.autoSyncWhileCharging {
                             Task { await syncCoordinator.handleChargerConnected() }
+                        } else if recorder.pendingSegmentCount > 0 {
+                            syncCoordinator.enqueuePendingTransfersToPhone()
                         }
                     }
                 }
         }
         .backgroundTask(.appRefresh) { _ in
             await syncCoordinator.handleBackgroundRefresh()
+        }
+        .backgroundTask(.watchConnectivity) {
+            await syncCoordinator.handleWatchConnectivityBackgroundTask()
         }
     }
 }

@@ -21,6 +21,18 @@ struct WatchRecorderCompanionApp: App {
                 sharedModel.handleBackgroundProcessingTask(processingTask)
             }
         }
+        BGTaskScheduler.shared.register(
+            forTaskWithIdentifier: CompanionSyncModel.backgroundMacSyncTaskIdentifier,
+            using: nil
+        ) { task in
+            guard let processingTask = task as? BGProcessingTask else {
+                task.setTaskCompleted(success: false)
+                return
+            }
+            Task { @MainActor in
+                sharedModel.handleBackgroundMacSyncTask(processingTask)
+            }
+        }
     }
 
     var body: some Scene {
@@ -29,10 +41,13 @@ struct WatchRecorderCompanionApp: App {
                 .onChange(of: scenePhase) { _, newPhase in
                     switch newPhase {
                     case .active:
+                        model.updatePhoneChargingState(autoTrigger: false)
                         model.refreshRelayStats()
                         model.requestWatchStatus(force: false)
                         model.promotePhoneTranscriptionToForeground()
-                        if model.phoneKeptWaitingCount > 0 || model.relayQueueCount > 0 {
+                        if model.shouldAutoUploadAllToMac && !model.phoneConversations.isEmpty {
+                            Task { await model.uploadPhoneConversationsToMac(includeUnreviewed: true) }
+                        } else if model.phoneKeptWaitingCount > 0 || model.relayQueueCount > 0 {
                             Task { await model.relayPendingToMac() }
                         }
                         if model.settings.isSyncConfigured {

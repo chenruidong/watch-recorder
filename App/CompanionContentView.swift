@@ -52,7 +52,7 @@ struct CompanionContentView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("100% Local · Zero Cloud Upload")
                         .font(.headline)
-                    Text("Watch records only clear conversations, syncs directly to your Mac on local Wi-Fi while charging, and transcribes locally on Mac.")
+                    Text("Watch records only clear conversations and transfers them in the background to iPhone for instant tinyasr triage. iPhone uploads to your Mac over local Wi-Fi or Tailscale whenever charging or on demand.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -142,7 +142,7 @@ struct CompanionContentView: View {
                     model.requestWatchSync(to: .mac)
                 } label: {
                     HStack {
-                        Label("Transfer Watch → Mac (\(status.pendingSegmentCount))", systemImage: "laptopcomputer.and.arrow.down")
+                        Label("Transfer Watch → iPhone → Mac (\(status.pendingSegmentCount))", systemImage: "laptopcomputer.and.arrow.down")
                         if model.isRequestingWatchSync {
                             Spacer()
                             ProgressView()
@@ -286,10 +286,9 @@ struct CompanionContentView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
-            Toggle("Auto-sync to Mac while Watch charges", isOn: $model.settings.autoSyncWhileCharging)
-            Toggle("Allow iPhone fallback when Mac offline", isOn: $model.settings.allowPhoneRelayFallback)
+            Toggle("Auto-send to Mac when Watch or iPhone charges", isOn: $model.settings.autoSyncWhileCharging)
 
-            Text("On the charger, Apple Watch uploads directly to your Mac over local Wi-Fi. Clips synced to iPhone are transcribed locally with tinyasr; tap Send to Mac on any clip to transfer it on demand.")
+            Text("Apple Watch always transfers clips in the background to iPhone. iPhone transcribes locally with tinyasr and uploads to your Mac over local Wi-Fi or Tailscale whenever either device is charging or when you tap Send to Mac.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -316,15 +315,19 @@ struct CompanionContentView: View {
             LabeledContent("Queued for Mac") {
                 Text("\(model.relayQueueCount) clip\(model.relayQueueCount == 1 ? "" : "s") (\(DurationFormatting.bytes(model.relayQueueBytes)))")
             }
+            LabeledContent("iPhone Power") {
+                Text(model.isPhoneCharging ? "Charging (Auto-sync active)" : "On Battery")
+                    .foregroundStyle(model.isPhoneCharging ? .green : .secondary)
+            }
             if model.phonePendingTranscriptionCount > 0 {
                 Button("Transcribe Pending on iPhone Now (\(model.phonePendingTranscriptionCount))") {
                     Task { await model.transcribePendingPhoneConversations(isBackground: false) }
                 }
                 .disabled(model.isTranscribingOnPhone)
             }
-            if model.relayQueueCount > 0 {
-                Button("Send Queued to Mac Now") {
-                    Task { await model.relayPendingToMac() }
+            if !model.phoneConversations.isEmpty {
+                Button("Send All to Mac Now (\(model.phoneConversations.count))") {
+                    Task { await model.uploadAllPhoneConversationsToMac() }
                 }
                 .disabled(model.isRelaying)
             }

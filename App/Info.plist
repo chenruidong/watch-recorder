@@ -22,6 +22,7 @@
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array>
 		<string>$(PRODUCT_BUNDLE_IDENTIFIER).transcribe</string>
+		<string>$(PRODUCT_BUNDLE_IDENTIFIER).macsync</string>
 	</array>
 	<key>UIApplicationSceneManifest</key>
 	<dict>

@@ -82,11 +82,14 @@ struct TranscriptsListView: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         Task {
+                            model.updatePhoneChargingState(autoTrigger: false)
                             model.requestWatchStatus(force: true)
                             if model.phonePendingTranscriptionCount > 0 {
                                 await model.transcribePendingPhoneConversations(isBackground: false)
                             }
-                            if model.phoneKeptWaitingCount > 0 {
+                            if model.shouldAutoUploadAllToMac && !model.phoneConversations.isEmpty {
+                                await model.uploadPhoneConversationsToMac(includeUnreviewed: true)
+                            } else if model.phoneKeptWaitingCount > 0 {
                                 await model.uploadKeptPhoneConversationsToMac()
                             }
                             if model.settings.isSyncConfigured {
@@ -94,7 +97,7 @@ struct TranscriptsListView: View {
                             }
                         }
                     } label: {
-                        if model.isLoadingLibrary || model.isTranscribingOnPhone {
+                        if model.isLoadingLibrary || model.isTranscribingOnPhone || model.isRelaying {
                             ProgressView()
                         } else {
                             Image(systemName: "arrow.clockwise")
@@ -203,13 +206,29 @@ struct TranscriptsListView: View {
                     HStack {
                         Text("On iPhone · Local Triage")
                         Spacer()
-                        if model.isTranscribingOnPhone {
+                        if model.isRelaying {
+                            HStack(spacing: 4) {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                Text("Sending to Mac…")
+                                    .font(.caption2)
+                                    .textCase(nil)
+                            }
+                        } else if model.settings.isSyncConfigured {
+                            Button {
+                                Task { await model.uploadAllPhoneConversationsToMac() }
+                            } label: {
+                                Label("Send All to Mac", systemImage: "laptopcomputer.and.arrow.down")
+                                    .font(.caption.weight(.medium))
+                                    .textCase(nil)
+                            }
+                        } else if model.isTranscribingOnPhone {
                             ProgressView()
                                 .controlSize(.mini)
                         }
                     }
                 } footer: {
-                    Text("Transcribed locally on iPhone with tinyasr. Delete noise here; Keep sends audio to your Mac for full Whisper transcription.")
+                    Text("Watch always transfers here in the background for instant tinyasr transcription. Delete noise here, tap Send All to Mac, or charge Watch/iPhone to auto-send everything to your Mac over Wi-Fi or Tailscale.")
                 }
             }
 
@@ -335,11 +354,14 @@ struct TranscriptsListView: View {
         .listStyle(.insetGrouped)
         .searchable(text: $searchText, prompt: "Search transcripts & marks")
         .refreshable {
+            model.updatePhoneChargingState(autoTrigger: false)
             model.requestWatchStatus(force: true)
             if model.phonePendingTranscriptionCount > 0 {
                 await model.transcribePendingPhoneConversations(isBackground: false)
             }
-            if model.phoneKeptWaitingCount > 0 {
+            if model.shouldAutoUploadAllToMac && !model.phoneConversations.isEmpty {
+                await model.uploadPhoneConversationsToMac(includeUnreviewed: true)
+            } else if model.phoneKeptWaitingCount > 0 {
                 await model.uploadKeptPhoneConversationsToMac()
             }
             await model.refreshConversations()
@@ -472,12 +494,12 @@ private struct WatchStatusMirrorRow: View {
                         Button {
                             model.requestWatchSync(to: .mac)
                         } label: {
-                            Label("Transfer Watch → Mac", systemImage: "laptopcomputer.and.arrow.down")
+                            Label("Transfer All → Mac (via iPhone)", systemImage: "laptopcomputer.and.arrow.down")
                         }
                         Button {
                             model.requestWatchSync(to: .phone)
                         } label: {
-                            Label("Sync to iPhone (tinyasr)", systemImage: "iphone.and.arrow.forward")
+                            Label("Sync Watch → iPhone (tinyasr)", systemImage: "iphone.and.arrow.forward")
                         }
                     } label: {
                         if model.isRequestingWatchSync || status.isSyncing {
@@ -542,7 +564,7 @@ private struct WatchStatusMirrorRow: View {
             parts.append(status.syncStatusMessage)
         } else if status.pendingSegmentCount > 0 {
             let clipWord = status.pendingSegmentCount == 1 ? "clip" : "clips"
-            parts.append("\(status.pendingSegmentCount) \(clipWord) on Watch (\(DurationFormatting.bytes(status.pendingBytes))) waiting for charger")
+            parts.append("\(status.pendingSegmentCount) \(clipWord) on Watch (\(DurationFormatting.bytes(status.pendingBytes))) → iPhone")
         } else if status.mode == .idle {
             parts.append("Not recording · 0 clips queued")
         } else if status.segmentsRecordedToday > 0 {
