@@ -193,7 +193,7 @@ struct TranscriptsListView: View {
                                 Button {
                                     Task { await model.keepPhoneConversationForMac(id: conversation.id) }
                                 } label: {
-                                    Label("Keep for Mac", systemImage: "laptopcomputer.and.arrow.down")
+                                    Label("Send to Mac", systemImage: "laptopcomputer.and.arrow.down")
                                 }
                                 .tint(.green)
                             }
@@ -468,8 +468,17 @@ private struct WatchStatusMirrorRow: View {
                 .accessibilityHint(isMonitoring ? "Long press to stop Apple Watch recording mode" : "Long press to start Apple Watch recording mode")
 
                 if let status = model.watchStatus, status.pendingSegmentCount > 0 {
-                    Button {
-                        model.requestWatchSyncNow()
+                    Menu {
+                        Button {
+                            model.requestWatchSync(to: .mac)
+                        } label: {
+                            Label("Transfer Watch → Mac", systemImage: "laptopcomputer.and.arrow.down")
+                        }
+                        Button {
+                            model.requestWatchSync(to: .phone)
+                        } label: {
+                            Label("Sync to iPhone (tinyasr)", systemImage: "iphone.and.arrow.forward")
+                        }
                     } label: {
                         if model.isRequestingWatchSync || status.isSyncing {
                             ProgressView()
@@ -1143,7 +1152,7 @@ struct TranscriptDetailView: View {
                                 }
                             }
                         } label: {
-                            Label("Keep for Mac", systemImage: "laptopcomputer.and.arrow.down")
+                            Label("Send to Mac", systemImage: "laptopcomputer.and.arrow.down")
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.borderedProminent)

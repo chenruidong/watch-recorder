@@ -151,7 +151,7 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
         if phonePendingTranscriptionCount > 0 && OnDeviceTinyASRService.isAvailable {
             Task { await transcribePendingPhoneConversations(isBackground: false) }
         }
-        if phoneKeptWaitingCount > 0 || (!settings.preferPhoneTriage && relayQueueCount > 0) {
+        if phoneKeptWaitingCount > 0 {
             Task { await relayPendingToMac() }
         }
         if settings.isSyncConfigured {
@@ -225,82 +225,9 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
         }
     }
 
-    /// Uploads either Kept phone-triage conversations (when `preferPhoneTriage == true`)
-    /// or all raw relay clips (when `preferPhoneTriage == false`) to the Mac over local Wi-Fi / Tailscale.
+    /// Uploads on-demand Kept on-iPhone conversations to the Mac over local Wi-Fi / Tailscale.
     public func relayPendingToMac() async {
-        guard !isRelaying else { return }
-
-        if settings.preferPhoneTriage {
-            await uploadKeptPhoneConversationsToMac()
-            return
-        }
-
-        let pending = store.pendingSegments()
-        guard !pending.isEmpty else {
-            statusBanner = "All clips synced to Mac"
-            return
-        }
-        guard settings.isSyncConfigured else {
-            statusBanner = "Configure pairing token first"
-            return
-        }
-
-        let bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "WatchRecorderLocalRelay") {}
-        isRelaying = true
-        defer {
-            isRelaying = false
-            refreshRelayStats()
-            if bgTaskID != .invalid {
-                UIApplication.shared.endBackgroundTask(bgTaskID)
-            }
-        }
-
-        guard let target = await resolveReachableMac() else {
-            statusBanner = "Mac not reachable on local Wi-Fi yet (\(pending.count) queued)"
-            store.appendDiagnostic("Relay deferred: Mac not reachable on local Wi-Fi")
-            return
-        }
-
-        var relayed = 0
-        var encounteredError = false
-        while !encounteredError {
-            let batch = store.pendingSegments()
-            if batch.isEmpty { break }
-            var progressedInBatch = false
-            for segment in batch {
-                let audioURL = localAudioURL(for: segment)
-                guard FileManager.default.fileExists(atPath: audioURL.path) else {
-                    store.removeSegment(id: segment.id)
-                    progressedInBatch = true
-                    continue
-                }
-                do {
-                    _ = try await client.uploadSegment(
-                        audioURL: audioURL,
-                        metadata: segment,
-                        host: target.host,
-                        port: target.port,
-                        pairingToken: settings.pairingToken
-                    )
-                    store.removeSegment(id: segment.id)
-                    try? FileManager.default.removeItem(at: audioURL)
-                    relayed += 1
-                    progressedInBatch = true
-                    refreshRelayStats()
-                    store.appendDiagnostic("Relayed segment \(segment.id.uuidString.prefix(8)) -> \(target.host):\(target.port)")
-                } catch {
-                    statusBanner = error.localizedDescription
-                    store.appendDiagnostic("Relay upload failed: \(error.localizedDescription)")
-                    encounteredError = true
-                    break
-                }
-            }
-            if !progressedInBatch { break }
-        }
-        if relayed > 0 {
-            statusBanner = "Relayed \(relayed) clip\(relayed == 1 ? "" : "s") locally to \(target.name)"
-            await refreshConversations()
-        }
+        await uploadKeptPhoneConversationsToMac()
     }
 
     // MARK: - On-iPhone Local Triage (`tinyasr`) & Selective Upload to Mac
@@ -923,7 +850,6 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
     }
 
     private func reconcileOrphanedSegmentsIntoPhoneLibrary() {
-        guard settings.preferPhoneTriage else { return }
         let knownSegIDs = Set(phoneConversations.flatMap { $0.segments.map(\.id) })
         let orphans = store.pendingSegments().filter { !knownSegIDs.contains($0.id) }
         guard !orphans.isEmpty else { return }
@@ -936,6 +862,32 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
             )
         }
         savePhoneLibrary()
+    }
+
+    /// Removes any local on-iPhone conversations whose segments are already safely stored on Mac
+    /// (so Watch -> Mac charger uploads and Watch -> iPhone transfers never create duplicates).
+    private func prunePhoneConversationsAlreadyOnMac() {
+        let macSegmentIDs = Set(conversations.flatMap { $0.segments.map(\.id) })
+        guard !macSegmentIDs.isEmpty else { return }
+        var removedCount = 0
+        phoneConversations.removeAll { conv in
+            guard !conv.segments.isEmpty else { return false }
+            let allOnMac = conv.segments.allSatisfy { macSegmentIDs.contains($0.id) }
+            if allOnMac {
+                for seg in conv.segments {
+                    let url = localAudioURL(for: seg)
+                    store.removeSegment(id: seg.id)
+                    try? FileManager.default.removeItem(at: url)
+                }
+                removedCount += 1
+            }
+            return allOnMac
+        }
+        if removedCount > 0 {
+            savePhoneLibrary()
+            refreshRelayStats()
+            store.appendDiagnostic("Pruned \(removedCount) local iPhone conversation(s) already synced to Mac")
+        }
     }
 
     private func installMemoryWarningObserver() {
@@ -977,6 +929,7 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
             connectedMacName = response.serverHostName
             lastLibrarySyncAt = Date()
             libraryError = nil
+            prunePhoneConversationsAlreadyOnMac()
         } catch {
             cachedReachableMac = nil
             libraryError = friendlyLibraryError(error)
@@ -1119,15 +1072,9 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
     }
 
     public func refreshRelayStats() {
-        if settings.preferPhoneTriage {
-            let kept = phoneConversations.filter { $0.reviewStatus == .kept }
-            relayQueueCount = kept.reduce(0) { $0 + $1.segments.count }
-            relayQueueBytes = kept.reduce(0) { $0 + $1.totalAudioBytes }
-        } else {
-            let pending = store.pendingSegments()
-            relayQueueCount = pending.count
-            relayQueueBytes = pending.reduce(0) { $0 + $1.fileSizeBytes }
-        }
+        let kept = phoneConversations.filter { $0.reviewStatus == .kept }
+        relayQueueCount = kept.reduce(0) { $0 + $1.segments.count }
+        relayQueueBytes = kept.reduce(0) { $0 + $1.totalAudioBytes }
     }
 
     private func resolveReachableMac() async -> DiscoveredMacServer? {
@@ -1200,9 +1147,18 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
         )
     }
 
-    /// Asks the Watch to sync its queued recordings immediately (live message when reachable,
-    /// or queued via applicationContext for the Watch's next wake when sleeping).
+    public enum WatchSyncRequestTarget: String, Sendable {
+        case mac
+        case phone
+    }
+
     public func requestWatchSyncNow() {
+        requestWatchSync(to: .mac)
+    }
+
+    /// Asks the Watch to sync its queued recordings immediately either directly to Mac (`mac`)
+    /// or to iPhone for local `tinyasr` transcription (`phone`).
+    public func requestWatchSync(to target: WatchSyncRequestTarget) {
         guard WCSession.isSupported() else { return }
         let session = WCSession.default
         guard session.activationState == .activated else {
@@ -1211,42 +1167,47 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
         }
         guard !isRequestingWatchSync else { return }
 
+        let command = (target == .mac) ? "syncToMac" : "syncToPhone"
+        let label = (target == .mac) ? "Mac" : "iPhone"
+
         if session.isReachable {
             isRequestingWatchSync = true
-            statusBanner = "Asking Watch to sync queued clips…"
+            statusBanner = "Asking Watch to sync to \(label)…"
             session.sendMessage(
-                ["command": "syncNow"],
+                ["command": command],
                 replyHandler: { [weak self] reply in
                     Task { @MainActor [weak self] in
                         guard let self else { return }
                         self.isRequestingWatchSync = false
                         self.applyWatchStatusPayload(reply)
-                        await self.relayPendingToMac()
-                        await self.refreshConversations()
+                        if target == .mac {
+                            await self.refreshConversations()
+                        }
                     }
                 },
                 errorHandler: { [weak self] error in
                     Task { @MainActor [weak self] in
                         guard let self else { return }
                         self.isRequestingWatchSync = false
-                        self.queueWatchSyncViaContext(session: session)
-                        self.statusBanner = "Watch busy (\(error.localizedDescription)); sync queued"
+                        self.queueWatchSyncViaContext(session: session, target: target)
+                        self.statusBanner = "Watch busy (\(error.localizedDescription)); queued sync to \(label)"
                     }
                 }
             )
         } else {
-            queueWatchSyncViaContext(session: session)
+            queueWatchSyncViaContext(session: session, target: target)
         }
     }
 
-    private func queueWatchSyncViaContext(session: WCSession) {
+    private func queueWatchSyncViaContext(session: WCSession, target: WatchSyncRequestTarget) {
         do {
             let settingsData = try SyncProtocol.makeJSONEncoder().encode(settings)
             try session.updateApplicationContext([
                 "settingsJSON": settingsData,
-                "syncRequestID": Date().timeIntervalSince1970
+                "syncRequestID": Date().timeIntervalSince1970,
+                "syncRequestTarget": target.rawValue
             ])
-            statusBanner = "Queued sync request for Watch's next wake"
+            statusBanner = "Queued Watch -> \(target == .mac ? "Mac" : "iPhone") sync for Watch's next wake"
         } catch {
             statusBanner = "Could not queue Watch sync: \(error.localizedDescription)"
         }
@@ -1431,13 +1392,7 @@ extension CompanionSyncModel: WCSessionDelegate {
             savedMeta.sha256 = LocalNetworkPolicy.sha256Hex(of: data)
             store.appendDiagnostic("Received clip \(meta.id.uuidString.prefix(8)) (\(data.count) bytes) from Apple Watch")
             Task { @MainActor in
-                if self.settings.preferPhoneTriage {
-                    self.ingestSegmentIntoPhoneTriage(savedMeta)
-                } else {
-                    self.refreshRelayStats()
-                    self.statusBanner = "Received clip from Watch — relaying to Mac"
-                    await self.relayPendingToMac()
-                }
+                self.ingestSegmentIntoPhoneTriage(savedMeta)
             }
         } catch {
             store.appendDiagnostic("Relay save failed: \(error.localizedDescription)")

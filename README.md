@@ -67,7 +67,9 @@
 1. Open **WatchRecorder** on your Mac and select **Local Wi-Fi Receiver** in the sidebar.
 2. Copy the **Pairing Token** (and note your Mac's `.local` hostname or LAN/Tailscale IP).
 3. Open **WatchRecorder** on iPhone → **Setup**, select your discovered Mac, paste the Pairing Token, and tap **Push to Watch**.
-4. Start monitoring on Apple Watch (or hold the Watch Status card on iPhone). When the Watch charges (or when you tap **Sync**), clips transfer to iPhone for automatic local `tinyasr` triage — Delete noise on iPhone, and Keep important conversations to transcribe with Whisper on your Mac.
+4. Start monitoring on Apple Watch (or hold the Watch Status card on iPhone):
+   - **On the charger**: Apple Watch uploads directly to your Mac over local Wi-Fi (cancelling any redundant iPhone transfers, and falling back to iPhone only if your Mac is offline).
+   - **Off charger / on demand**: Sync clips to your iPhone for instant offline `tinyasr` transcription (Delete noise on iPhone, or tap **Send to Mac** on demand for full Mac Whisper transcription), or trigger **Transfer Watch → Mac** directly from the iPhone Watch Status card.
 
 ## License & Third-Party Credits
 

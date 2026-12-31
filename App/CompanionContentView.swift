@@ -139,15 +139,22 @@ struct CompanionContentView: View {
 
             if let status = model.watchStatus, status.pendingSegmentCount > 0 {
                 Button {
-                    model.requestWatchSyncNow()
+                    model.requestWatchSync(to: .mac)
                 } label: {
                     HStack {
-                        Text("Sync Watch Clips Now (\(status.pendingSegmentCount))")
+                        Label("Transfer Watch → Mac (\(status.pendingSegmentCount))", systemImage: "laptopcomputer.and.arrow.down")
                         if model.isRequestingWatchSync {
                             Spacer()
                             ProgressView()
                         }
                     }
+                }
+                .disabled(model.isRequestingWatchSync)
+
+                Button {
+                    model.requestWatchSync(to: .phone)
+                } label: {
+                    Label("Sync Watch → iPhone (tinyasr)", systemImage: "iphone.and.arrow.forward")
                 }
                 .disabled(model.isRequestingWatchSync)
             }
@@ -279,11 +286,10 @@ struct CompanionContentView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
-            Toggle("Auto-sync while Watch charges", isOn: $model.settings.autoSyncWhileCharging)
-            Toggle("Allow local iPhone Wi-Fi relay", isOn: $model.settings.allowPhoneRelayFallback)
-            Toggle("Review on iPhone first (local tinyasr)", isOn: $model.settings.preferPhoneTriage)
+            Toggle("Auto-sync to Mac while Watch charges", isOn: $model.settings.autoSyncWhileCharging)
+            Toggle("Allow iPhone fallback when Mac offline", isOn: $model.settings.allowPhoneRelayFallback)
 
-            Text("When enabled, Watch sends clips to iPhone first for instant background transcription. Delete noise on iPhone; only Kept conversations upload to Mac for Whisper.")
+            Text("On the charger, Apple Watch uploads directly to your Mac over local Wi-Fi. Clips synced to iPhone are transcribed locally with tinyasr; tap Send to Mac on any clip to transfer it on demand.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -304,10 +310,10 @@ struct CompanionContentView: View {
                 Text(OnDeviceTinyASRService.isAvailable ? "Bundled (Offline EN/ZH)" : "Not bundled")
                     .foregroundStyle(OnDeviceTinyASRService.isAvailable ? .green : .secondary)
             }
-            LabeledContent("Unreviewed on iPhone") {
+            LabeledContent("On iPhone (Unreviewed)") {
                 Text("\(model.phoneUnreviewedCount) conversation\(model.phoneUnreviewedCount == 1 ? "" : "s")")
             }
-            LabeledContent("Kept · Waiting for Mac") {
+            LabeledContent("Queued for Mac") {
                 Text("\(model.relayQueueCount) clip\(model.relayQueueCount == 1 ? "" : "s") (\(DurationFormatting.bytes(model.relayQueueBytes)))")
             }
             if model.phonePendingTranscriptionCount > 0 {
@@ -317,7 +323,7 @@ struct CompanionContentView: View {
                 .disabled(model.isTranscribingOnPhone)
             }
             if model.relayQueueCount > 0 {
-                Button(model.settings.preferPhoneTriage ? "Send Kept to Mac Now" : "Relay to Mac Now") {
+                Button("Send Queued to Mac Now") {
                     Task { await model.relayPendingToMac() }
                 }
                 .disabled(model.isRelaying)

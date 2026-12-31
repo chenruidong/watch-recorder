@@ -100,19 +100,34 @@ struct WatchContentView: View {
                     .foregroundStyle(.secondary)
 
                 Button {
-                    Task { await syncCoordinator.syncNow(triggeredByCharger: false) }
+                    Task {
+                        let dest: WatchSyncDestination = syncCoordinator.isCharging ? .macFirst : .phoneOnly
+                        await syncCoordinator.syncNow(destination: dest, triggeredByCharger: false)
+                    }
                 } label: {
                     if syncCoordinator.isSyncing {
                         ProgressView()
+                    } else if syncCoordinator.isCharging {
+                        Label("Sync to Mac", systemImage: "laptopcomputer.and.arrow.down")
                     } else if syncCoordinator.inFlightRelayCount > 0 {
-                        Label("Reset & Retry Sync", systemImage: "arrow.clockwise")
+                        Label("Reset iPhone Sync", systemImage: "arrow.clockwise")
                     } else {
-                        Label("Sync Now", systemImage: "arrow.triangle.2.circlepath")
+                        Label("Sync to iPhone", systemImage: "iphone.and.arrow.forward")
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(syncCoordinator.inFlightRelayCount > 0 ? .orange : .blue)
+                .tint(syncCoordinator.isCharging ? .green : (syncCoordinator.inFlightRelayCount > 0 ? .orange : .blue))
                 .disabled(syncCoordinator.isSyncing || recorder.pendingSegmentCount == 0)
+
+                if !syncCoordinator.isCharging && recorder.pendingSegmentCount > 0 {
+                    Button {
+                        Task { await syncCoordinator.syncNow(destination: .macFirst, triggeredByCharger: false) }
+                    } label: {
+                        Label("Sync to Mac", systemImage: "wifi")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(syncCoordinator.isSyncing)
+                }
 
                 if let lastSync = syncCoordinator.lastSyncDate {
                     Text("Last sync \(lastSync, style: .relative) ago")

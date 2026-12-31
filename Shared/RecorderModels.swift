@@ -181,9 +181,6 @@ public struct RecorderSettings: Codable, Equatable, Sendable {
     public var pairingToken: String
     public var autoSyncWhileCharging: Bool
     public var allowPhoneRelayFallback: Bool
-    /// When true, Watch hands clips to iPhone first so iPhone runs local `tinyasr` transcription
-    /// in the background for instant review (Delete irrelevant clips on iPhone, Keep useful ones for Mac Whisper).
-    public var preferPhoneTriage: Bool
     public var vadSensitivity: VADSensitivity
     public var powerProfile: PowerProfile
     public var maxSegmentMinutes: Int
@@ -197,7 +194,6 @@ public struct RecorderSettings: Codable, Equatable, Sendable {
         pairingToken: String = "",
         autoSyncWhileCharging: Bool = true,
         allowPhoneRelayFallback: Bool = true,
-        preferPhoneTriage: Bool = true,
         vadSensitivity: VADSensitivity = .balanced,
         powerProfile: PowerProfile = .superPowerSaver,
         maxSegmentMinutes: Int = 15,
@@ -210,7 +206,6 @@ public struct RecorderSettings: Codable, Equatable, Sendable {
         self.pairingToken = pairingToken
         self.autoSyncWhileCharging = autoSyncWhileCharging
         self.allowPhoneRelayFallback = allowPhoneRelayFallback
-        self.preferPhoneTriage = preferPhoneTriage
         self.vadSensitivity = vadSensitivity
         self.powerProfile = powerProfile
         self.maxSegmentMinutes = maxSegmentMinutes
@@ -220,7 +215,7 @@ public struct RecorderSettings: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case macHost, macFallbackHosts, macPort, pairingToken
-        case autoSyncWhileCharging, allowPhoneRelayFallback, preferPhoneTriage
+        case autoSyncWhileCharging, allowPhoneRelayFallback
         case vadSensitivity, powerProfile, maxSegmentMinutes
         case conversationMergeGapMinutes, autoPauseBelowBatteryPercent
     }
@@ -233,7 +228,6 @@ public struct RecorderSettings: Codable, Equatable, Sendable {
         pairingToken = try c.decodeIfPresent(String.self, forKey: .pairingToken) ?? ""
         autoSyncWhileCharging = try c.decodeIfPresent(Bool.self, forKey: .autoSyncWhileCharging) ?? true
         allowPhoneRelayFallback = try c.decodeIfPresent(Bool.self, forKey: .allowPhoneRelayFallback) ?? true
-        preferPhoneTriage = try c.decodeIfPresent(Bool.self, forKey: .preferPhoneTriage) ?? true
         vadSensitivity = try c.decodeIfPresent(VADSensitivity.self, forKey: .vadSensitivity) ?? .balanced
         powerProfile = try c.decodeIfPresent(PowerProfile.self, forKey: .powerProfile) ?? .superPowerSaver
         maxSegmentMinutes = try c.decodeIfPresent(Int.self, forKey: .maxSegmentMinutes) ?? 15
