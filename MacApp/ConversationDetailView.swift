@@ -90,7 +90,7 @@ struct ConversationDetailView: View {
             Menu {
                 ForEach(TranscriptionLanguageMode.allCases) { mode in
                     Button("Re-transcribe: \(mode.displayName)") {
-                        store.enqueueTranscription(conversationID: conversation.id, overrideLanguageMode: mode)
+                        store.enqueueTranscription(conversationID: conversation.id, overrideLanguageMode: mode, forceRestart: true)
                     }
                 }
             } label: {
@@ -235,19 +235,50 @@ struct ConversationDetailView: View {
 
             switch conversation.transcriptionState {
             case .pending, .transcribing:
+                let total = conversation.segments.count
+                let done = conversation.transcribedSegmentIDs.count
                 HStack(spacing: 10) {
                     ProgressView()
-                    Text("Transcribing locally on Mac (\(store.settings.transcription.engine.displayName))…")
-                        .foregroundStyle(.secondary)
+                    if total > 1 && done > 0 {
+                        Text("Transcribing locally on Mac — \(done)/\(total) clips saved…")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("Transcribing locally on Mac (\(store.settings.transcription.engine.displayName))…")
+                            .foregroundStyle(.secondary)
+                    }
                 }
-                .padding(.vertical, 16)
+                .padding(.vertical, 8)
+
+                if !conversation.utterances.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(conversation.utterances) { utterance in
+                            UtteranceRowView(
+                                utterance: utterance,
+                                onSeek: {
+                                    player.jumpTo(
+                                        segmentID: utterance.segmentID,
+                                        offsetSeconds: utterance.startOffsetSeconds,
+                                        autoPlay: true
+                                    )
+                                },
+                                onCommitText: { newText in
+                                    store.updateUtteranceText(
+                                        conversationID: conversation.id,
+                                        utteranceID: utterance.id,
+                                        text: newText
+                                    )
+                                }
+                            )
+                        }
+                    }
+                }
 
             case .failed(let message):
                 VStack(alignment: .leading, spacing: 8) {
                     Label(message, systemImage: "exclamationmark.triangle")
                         .foregroundStyle(.red)
                     Button("Retry Local Transcription") {
-                        store.enqueueTranscription(conversationID: conversation.id)
+                        store.enqueueTranscription(conversationID: conversation.id, forceRestart: true)
                     }
                 }
                 .padding(.vertical, 8)

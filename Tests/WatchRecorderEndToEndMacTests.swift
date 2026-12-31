@@ -460,6 +460,186 @@ final class WatchRecorderEndToEndMacTests: XCTestCase {
         XCTAssertEqual(tracker.order, segIDs, "Queued conversations should transcribe in FIFO order")
     }
 
+    func testMacIncrementalPerClipSavingDuringMultiSegmentTranscription() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("WatchRecorderIncremental-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        final class Gate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var allowSecond = false
+            private var secondEntered = false
+
+            func markSecondEntered() {
+                lock.lock()
+                secondEntered = true
+                lock.unlock()
+            }
+            func isSecondEntered() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return secondEntered
+            }
+            func openSecond() {
+                lock.lock()
+                allowSecond = true
+                lock.unlock()
+            }
+            func canFinishSecond() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return allowSecond
+            }
+        }
+
+        let gate = Gate()
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        let seg1 = AudioSegmentMetadata(startedAt: base, endedAt: base.addingTimeInterval(10), durationSeconds: 10)
+        let seg2 = AudioSegmentMetadata(startedAt: base.addingTimeInterval(20), endedAt: base.addingTimeInterval(30), durationSeconds: 10)
+
+        let mockService = LocalTranscriptionService { _, seg, _ in
+            if seg.id == seg2.id {
+                gate.markSecondEntered()
+                while !gate.canFinishSecond() {
+                    try await Task.sleep(nanoseconds: 25_000_000)
+                }
+            }
+            return TranscriptionOutcome(
+                utterances: [
+                    TranscriptUtterance(
+                        segmentID: seg.id,
+                        startOffsetSeconds: 0,
+                        endOffsetSeconds: 5,
+                        absoluteStart: seg.startedAt,
+                        text: seg.id == seg1.id ? "First clip text" : "Second clip text"
+                    )
+                ],
+                detectedLanguageLabel: "MockIncremental"
+            )
+        }
+
+        let store = await MainActor.run {
+            ConversationLibraryStore(rootURL: tempRoot, transcriber: mockService, autoStartServer: false)
+        }
+
+        let r1 = try await store.ingestUploadedSegment(audioData: Data("clip1".utf8), metadata: seg1)
+        let r2 = try await store.ingestUploadedSegment(audioData: Data("clip2".utf8), metadata: seg2)
+        XCTAssertEqual(r1.conversationID, r2.conversationID)
+
+        // Wait until clip 1 finished and clip 2 is blocked mid-transcription.
+        for _ in 0..<80 {
+            if gate.isSecondEntered() { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertTrue(gate.isSecondEntered())
+
+        // Verify clip 1's transcript is ALREADY saved in memory AND persisted in library.json while clip 2 is still running!
+        let midConv = await MainActor.run { store.conversations.first(where: { $0.id == r1.conversationID }) }
+        XCTAssertEqual(midConv?.transcriptionState, .transcribing)
+        XCTAssertEqual(midConv?.transcribedSegmentIDs, Set([seg1.id]))
+        XCTAssertEqual(midConv?.utterances.map(\.text), ["First clip text"])
+
+        let persistedData = try Data(contentsOf: tempRoot.appendingPathComponent("library.json"))
+        let persisted = try SyncProtocol.makeJSONDecoder().decode([ConversationRecord].self, from: persistedData)
+        XCTAssertEqual(persisted.first?.utterances.map(\.text), ["First clip text"])
+
+        // Let clip 2 finish and verify full completion.
+        gate.openSecond()
+        for _ in 0..<80 {
+            let done = await MainActor.run {
+                store.conversations.first(where: { $0.id == r1.conversationID })?.transcriptionState == .completed
+            }
+            if done { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        let finalConv = await MainActor.run { store.conversations.first(where: { $0.id == r1.conversationID }) }
+        XCTAssertEqual(finalConv?.transcriptionState, .completed)
+        XCTAssertEqual(finalConv?.utterances.map(\.text), ["First clip text", "Second clip text"])
+        XCTAssertEqual(finalConv?.transcribedSegmentIDs, Set([seg1.id, seg2.id]))
+    }
+
+    func testDeletingActiveConversationCancelsMacTranscriptionImmediately() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("WatchRecorderCancelDelete-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        final class CancelTracker: @unchecked Sendable {
+            private let lock = NSLock()
+            private var startedFirst = false
+            private var cancelledFirst = false
+
+            func markStartedFirst() { lock.lock(); startedFirst = true; lock.unlock() }
+            func isStartedFirst() -> Bool { lock.lock(); defer { lock.unlock() }; return startedFirst }
+            func markCancelledFirst() { lock.lock(); cancelledFirst = true; lock.unlock() }
+            func isCancelledFirst() -> Bool { lock.lock(); defer { lock.unlock() }; return cancelledFirst }
+        }
+
+        let tracker = CancelTracker()
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        let seg1 = AudioSegmentMetadata(startedAt: base, endedAt: base.addingTimeInterval(10), durationSeconds: 10)
+        let seg2 = AudioSegmentMetadata(startedAt: base.addingTimeInterval(1200), endedAt: base.addingTimeInterval(1210), durationSeconds: 10)
+
+        let mockService = LocalTranscriptionService { _, seg, _ in
+            if seg.id == seg1.id {
+                tracker.markStartedFirst()
+                do {
+                    try await Task.sleep(nanoseconds: 10_000_000_000)
+                } catch is CancellationError {
+                    tracker.markCancelledFirst()
+                    throw CancellationError()
+                }
+            }
+            return TranscriptionOutcome(
+                utterances: [
+                    TranscriptUtterance(
+                        segmentID: seg.id,
+                        startOffsetSeconds: 0,
+                        endOffsetSeconds: 4,
+                        absoluteStart: seg.startedAt,
+                        text: "Second conversation kept"
+                    )
+                ],
+                detectedLanguageLabel: "MockCancel"
+            )
+        }
+
+        let store = await MainActor.run {
+            ConversationLibraryStore(rootURL: tempRoot, transcriber: mockService, autoStartServer: false)
+        }
+
+        let r1 = try await store.ingestUploadedSegment(audioData: Data("conv1-audio".utf8), metadata: seg1)
+        let r2 = try await store.ingestUploadedSegment(audioData: Data("conv2-audio".utf8), metadata: seg2)
+        let conv1AudioURL = await MainActor.run { store.audioURL(for: seg1) }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: conv1AudioURL.path))
+
+        // Wait until conv1 is actively transcribing, then delete it from "iPhone".
+        for _ in 0..<80 {
+            if tracker.isStartedFirst() { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertTrue(tracker.isStartedFirst())
+
+        let deleted = await MainActor.run { store.deleteConversation(id: r1.conversationID, source: "iPhone") }
+        XCTAssertTrue(deleted)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: conv1AudioURL.path))
+
+        // Wait for cancellation + conv2 completion (must finish far faster than the 10s sleep!).
+        for _ in 0..<80 {
+            let conv2Done = await MainActor.run {
+                store.conversations.first(where: { $0.id == r2.conversationID })?.transcriptionState == .completed
+            }
+            if tracker.isCancelledFirst() && conv2Done { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        XCTAssertTrue(tracker.isCancelledFirst(), "Deleting an active conversation must immediately cancel its transcription task")
+        let remaining = await MainActor.run { store.conversations }
+        XCTAssertEqual(remaining.map(\.id), [r2.conversationID])
+        XCTAssertEqual(remaining.first?.transcriptionState, .completed)
+    }
+
     // MARK: - Audio Helpers
 
     private func decodeToMono16kFloat(url: URL) throws -> [Float] {

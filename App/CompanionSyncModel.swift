@@ -85,6 +85,7 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
     /// - `.unreviewed`: stays on iPhone until user Deletes or taps "Keep for Mac".
     /// - `.kept`: queued to upload to Mac for full Whisper Large v3 Turbo transcription.
     @Published public private(set) var phoneConversations: [ConversationRecord] = []
+    @Published public private(set) var uploadedToMacSegmentIDs: Set<UUID> = []
 
     // Mac transcript library state (loaded strictly over local Wi-Fi / Tailscale, never persisted to cloud)
     @Published public private(set) var conversations: [ConversationRecord] = []
@@ -100,6 +101,9 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
     private let client = LocalSyncClient(timeout: 20, allowsCellularAccess: true)
     private let tinyASR = OnDeviceTinyASRService()
     private let phoneLibraryFileURL: URL
+    private let macSyncStateFileURL: URL
+    private var macConversationIDBySegmentID: [UUID: UUID] = [:]
+    private var pendingMacDeleteConversationIDs: Set<UUID> = []
     private var cachedReachableMac: DiscoveredMacServer?
     private var lastWatchStatusPollAt: Date = .distantPast
     private var transcriptionLoopTask: Task<Void, Never>?
@@ -130,7 +134,11 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
     }
 
     public var phoneKeptWaitingCount: Int {
-        phoneConversations.filter { $0.reviewStatus == .kept }.count
+        phoneConversations.filter { $0.reviewStatus == .kept && hasUnuploadedSegments($0) }.count
+    }
+
+    public var phoneUnuploadedConversationsCount: Int {
+        phoneConversations.filter { hasUnuploadedSegments($0) }.count
     }
 
     public var phonePendingTranscriptionCount: Int {
@@ -141,25 +149,71 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
         phoneConversations.reduce(0) { $0 + $1.totalAudioBytes }
     }
 
+    /// Mac conversation IDs that currently overlap an active on-iPhone conversation (still awaiting
+    /// completed Mac Whisper transcription). Hidden from the Mac section so each recording appears once.
+    public var hiddenMacConversationIDs: Set<UUID> {
+        let phoneSegIDs = Set(phoneConversations.flatMap { $0.segments.map(\.id) })
+        guard !phoneSegIDs.isEmpty else { return [] }
+        var hidden: Set<UUID> = []
+        for macConv in conversations {
+            if macConv.segments.contains(where: { phoneSegIDs.contains($0.id) }) {
+                hidden.insert(macConv.id)
+            }
+        }
+        return hidden
+    }
+
+    public var visibleMacConversations: [ConversationRecord] {
+        let hidden = hiddenMacConversationIDs
+        return conversations.filter { !hidden.contains($0.id) }
+    }
+
     public var unreviewedCount: Int {
-        phoneUnreviewedCount + conversations.filter { $0.reviewStatus == .unreviewed }.count
+        phoneUnreviewedCount + visibleMacConversations.filter { $0.reviewStatus == .unreviewed }.count
     }
 
     public var keptCount: Int {
-        phoneKeptWaitingCount + conversations.filter { $0.reviewStatus == .kept }.count
+        phoneConversations.filter { $0.reviewStatus == .kept }.count
+            + visibleMacConversations.filter { $0.reviewStatus == .kept }.count
     }
 
     public var totalConversationsCount: Int {
-        phoneConversations.count + conversations.count
+        phoneConversations.count + visibleMacConversations.count
+    }
+
+    public func hasUnuploadedSegments(_ conv: ConversationRecord) -> Bool {
+        conv.segments.contains { !uploadedToMacSegmentIDs.contains($0.id) }
+    }
+
+    public func isUploadedToMac(_ conv: ConversationRecord) -> Bool {
+        !conv.segments.isEmpty && conv.segments.allSatisfy { uploadedToMacSegmentIDs.contains($0.id) }
+    }
+
+    public func matchingMacConversation(for phoneConv: ConversationRecord) -> ConversationRecord? {
+        let segIDs = Set(phoneConv.segments.map(\.id))
+        if let bySegment = conversations.first(where: { macConv in
+            macConv.segments.contains(where: { segIDs.contains($0.id) })
+        }) {
+            return bySegment
+        }
+        for seg in phoneConv.segments {
+            if let macID = macConversationIDBySegmentID[seg.id],
+               let byID = conversations.first(where: { $0.id == macID }) {
+                return byID
+            }
+        }
+        return nil
     }
 
     public init(store: LocalSegmentStore = LocalSegmentStore(directoryName: "WatchRecorderRelayQueue")) {
         self.store = store
         self.phoneLibraryFileURL = store.baseDirectory.appendingPathComponent("phone-triage-library.json")
+        self.macSyncStateFileURL = store.baseDirectory.appendingPathComponent("phone-mac-sync-state.json")
         self.settings = RecorderSettingsStore.load()
         self.watchStatus = Self.loadCachedWatchStatus()
         super.init()
 
+        loadMacSyncState()
         loadPhoneLibrary()
         reconcileOrphanedSegmentsIntoPhoneLibrary()
         refreshRelayStats()
@@ -172,9 +226,9 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
         if phonePendingTranscriptionCount > 0 && OnDeviceTinyASRService.isAvailable {
             Task { await transcribePendingPhoneConversations(isBackground: false) }
         }
-        if shouldAutoUploadAllToMac && !phoneConversations.isEmpty {
+        if shouldAutoUploadAllToMac && phoneUnuploadedConversationsCount > 0 {
             Task { await uploadPhoneConversationsToMac(includeUnreviewed: true) }
-        } else if phoneKeptWaitingCount > 0 {
+        } else if phoneKeptWaitingCount > 0 || !pendingMacDeleteConversationIDs.isEmpty {
             Task { await relayPendingToMac() }
         }
         if settings.isSyncConfigured {
@@ -198,8 +252,8 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
         let nowCharging = (state == .charging || state == .full)
         let becameCharging = !isPhoneCharging && nowCharging
         isPhoneCharging = nowCharging
-        if autoTrigger && becameCharging && settings.autoSyncWhileCharging && !phoneConversations.isEmpty {
-            store.appendDiagnostic("iPhone charging detected — auto-uploading \(phoneConversations.count) conversation(s) to Mac")
+        if autoTrigger && becameCharging && settings.autoSyncWhileCharging && phoneUnuploadedConversationsCount > 0 {
+            store.appendDiagnostic("iPhone charging detected — auto-uploading \(phoneUnuploadedConversationsCount) conversation(s) to Mac")
             Task { await uploadPhoneConversationsToMac(includeUnreviewed: true) }
         }
     }
@@ -327,7 +381,8 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
     }
 
     /// Permanently deletes an On-iPhone conversation and all of its local audio files.
-    /// Never uploaded to Mac.
+    /// If any clips were already uploaded to Mac, also cancels the Mac transcription job
+    /// and permanently deletes the matching recording on Mac (retrying automatically if Mac is offline).
     public func deletePhoneConversation(id: UUID) {
         guard let idx = phoneConversations.firstIndex(where: { $0.id == id }) else { return }
         if activeTranscriptionConversationID == id {
@@ -339,15 +394,79 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
         pendingLanguageOverrides.removeValue(forKey: id)
         phoneTranscriptionProgress.removeValue(forKey: id)
         let removed = phoneConversations.remove(at: idx)
+
+        let removedSegIDs = Set(removed.segments.map(\.id))
+        var macIDsToDelete: Set<UUID> = []
         for seg in removed.segments {
+            if let mappedMacID = macConversationIDBySegmentID.removeValue(forKey: seg.id) {
+                macIDsToDelete.insert(mappedMacID)
+            }
+            uploadedToMacSegmentIDs.remove(seg.id)
             let url = localAudioURL(for: seg)
             store.removeSegment(id: seg.id)
             try? FileManager.default.removeItem(at: url)
         }
+        for macConv in conversations where macConv.segments.contains(where: { removedSegIDs.contains($0.id) }) {
+            macIDsToDelete.insert(macConv.id)
+        }
+
+        if !macIDsToDelete.isEmpty {
+            pendingMacDeleteConversationIDs.formUnion(macIDsToDelete)
+            conversations.removeAll { macIDsToDelete.contains($0.id) }
+            totalMacAudioBytes = conversations.reduce(0) { $0 + $1.totalAudioBytes }
+        }
+
         savePhoneLibrary()
+        saveMacSyncState()
         refreshRelayStats()
-        store.appendDiagnostic("Deleted on-iPhone conversation \"\(removed.title)\" (\(removed.segments.count) clip(s)) without sending to Mac")
-        statusBanner = "Deleted recording on iPhone"
+
+        if !macIDsToDelete.isEmpty {
+            store.appendDiagnostic("Deleted on-iPhone conversation \"\(removed.title)\" and queued cancel/delete on Mac (\(macIDsToDelete.count) job(s))")
+            statusBanner = "Deleted recording on iPhone & cancelling on Mac…"
+            Task { await self.drainPendingMacDeletes() }
+        } else {
+            store.appendDiagnostic("Deleted on-iPhone conversation \"\(removed.title)\" (\(removed.segments.count) clip(s)) without sending to Mac")
+            statusBanner = "Deleted recording on iPhone"
+        }
+    }
+
+    /// Sends pending DELETE requests to Mac (cancelling any active Whisper job and deleting audio on Mac).
+    public func drainPendingMacDeletes() async {
+        guard !pendingMacDeleteConversationIDs.isEmpty, settings.isSyncConfigured else { return }
+        guard let target = await resolveMacTarget() else {
+            scheduleBackgroundMacSyncTask()
+            return
+        }
+        let ids = Array(pendingMacDeleteConversationIDs)
+        var deletedAny = false
+        for macID in ids {
+            do {
+                _ = try await client.deleteConversation(
+                    id: macID,
+                    host: target.host,
+                    port: target.port,
+                    pairingToken: settings.pairingToken
+                )
+                pendingMacDeleteConversationIDs.remove(macID)
+                conversations.removeAll { $0.id == macID }
+                deletedAny = true
+                store.appendDiagnostic("Cancelled & deleted Mac conversation \(macID.uuidString.prefix(8))")
+            } catch LocalSyncClient.SyncError.httpError(404, _) {
+                pendingMacDeleteConversationIDs.remove(macID)
+                conversations.removeAll { $0.id == macID }
+                deletedAny = true
+            } catch {
+                cachedReachableMac = nil
+                store.appendDiagnostic("Mac cancel/delete deferred (\(macID.uuidString.prefix(8))): \(error.localizedDescription)")
+                scheduleBackgroundMacSyncTask()
+                break
+            }
+        }
+        saveMacSyncState()
+        if deletedAny {
+            totalMacAudioBytes = conversations.reduce(0) { $0 + $1.totalAudioBytes }
+            statusBanner = "Deleted recording on iPhone & Mac"
+        }
     }
 
     /// Uploads all Kept On-iPhone conversations to Mac with SHA-256 verification.
@@ -355,25 +474,26 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
         await uploadPhoneConversationsToMac(includeUnreviewed: false)
     }
 
-    /// Uploads On-iPhone conversations to Mac over local Wi-Fi / Tailscale with SHA-256 verification,
-    /// safely coexisting with concurrent Watch -> iPhone delivery and local `tinyasr` transcription.
-    /// - When `includeUnreviewed == true` (Watch charging, iPhone charging, or user tapped "Send All to Mac"),
-    ///   uploads all pending conversations on iPhone.
-    /// - When `includeUnreviewed == false`, uploads only conversations marked `.kept`.
+    /// Uploads On-iPhone clips to Mac over local Wi-Fi / Tailscale with SHA-256 verification
+    /// WITHOUT interrupting or removing local on-iPhone `tinyasr` transcription.
+    /// Both iPhone (`tinyasr`) and Mac (`whisper.cpp`) always run; local iPhone copies are only
+    /// pruned once Mac's Whisper transcription completes (or when the user deletes the recording).
     public func uploadPhoneConversationsToMac(includeUnreviewed: Bool) async {
         if includeUnreviewed {
             pendingIncludeUnreviewedUpload = true
         }
         guard !isRelaying else { return }
 
+        await drainPendingMacDeletes()
+
         let initialIncludeAll = includeUnreviewed || pendingIncludeUnreviewedUpload || shouldAutoUploadAllToMac || pendingAutoUploadToMacRequested
-        let hasWork = phoneConversations.contains { initialIncludeAll || $0.reviewStatus == .kept }
+        let hasWork = phoneConversations.contains { (initialIncludeAll || $0.reviewStatus == .kept) && hasUnuploadedSegments($0) }
         guard hasWork else {
             pendingIncludeUnreviewedUpload = false
             return
         }
         guard settings.isSyncConfigured else {
-            let count = phoneConversations.filter { initialIncludeAll || $0.reviewStatus == .kept }.count
+            let count = phoneConversations.filter { (initialIncludeAll || $0.reviewStatus == .kept) && hasUnuploadedSegments($0) }.count
             statusBanner = "\(count) conversation\(count == 1 ? "" : "s") waiting — configure Mac pairing in Setup"
             pendingIncludeUnreviewedUpload = false
             return
@@ -405,7 +525,7 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
         while !stopSignal.isStopped {
             let uploadAll = includeUnreviewed || pendingIncludeUnreviewedUpload || shouldAutoUploadAllToMac || pendingAutoUploadToMacRequested
             let candidates = phoneConversations
-                .filter { uploadAll || $0.reviewStatus == .kept }
+                .filter { (uploadAll || $0.reviewStatus == .kept) && hasUnuploadedSegments($0) }
                 .sorted { $0.startedAt < $1.startedAt }
             guard !candidates.isEmpty else { break }
 
@@ -422,32 +542,57 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
             var madeProgress = false
             for conv in candidates {
                 if stopSignal.isStopped { break }
-                var uploadedSegIDs: Set<UUID> = []
+                // Re-verify the user didn't delete this conversation while earlier conversations uploaded.
+                guard phoneConversations.contains(where: { $0.id == conv.id }) else { continue }
+
                 var allSegmentsAccepted = true
+                var lastMacConvID: UUID?
+                var uploadedAnyInConv = false
 
                 for seg in conv.segments {
                     if stopSignal.isStopped {
                         allSegmentsAccepted = false
                         break
                     }
+                    // If user deleted this conversation mid-upload, stop uploading immediately.
+                    guard phoneConversations.contains(where: { $0.id == conv.id }) else {
+                        allSegmentsAccepted = false
+                        break
+                    }
+                    if uploadedToMacSegmentIDs.contains(seg.id) {
+                        continue
+                    }
                     let url = localAudioURL(for: seg)
                     guard FileManager.default.fileExists(atPath: url.path) else {
-                        store.removeSegment(id: seg.id)
-                        uploadedSegIDs.insert(seg.id)
+                        uploadedToMacSegmentIDs.insert(seg.id)
                         continue
                     }
                     do {
-                        _ = try await client.uploadSegment(
+                        let receipt = try await client.uploadSegment(
                             audioURL: url,
                             metadata: seg,
                             host: target.host,
                             port: target.port,
                             pairingToken: settings.pairingToken
                         )
-                        uploadedSegIDs.insert(seg.id)
+                        // If the user deleted the conversation on iPhone while this HTTP POST was in flight,
+                        // immediately queue a cancel/delete for the newly created/updated Mac conversation.
+                        if !phoneConversations.contains(where: { $0.id == conv.id }) {
+                            pendingMacDeleteConversationIDs.insert(receipt.conversationID)
+                            saveMacSyncState()
+                            Task { await self.drainPendingMacDeletes() }
+                            allSegmentsAccepted = false
+                            break
+                        }
+                        uploadedToMacSegmentIDs.insert(seg.id)
+                        macConversationIDBySegmentID[seg.id] = receipt.conversationID
+                        lastMacConvID = receipt.conversationID
                         uploadedSegments += 1
+                        uploadedAnyInConv = true
                         madeProgress = true
-                        store.appendDiagnostic("Sent clip \(seg.id.uuidString.prefix(8)) -> \(target.host):\(target.port)")
+                        saveMacSyncState()
+                        refreshRelayStats()
+                        store.appendDiagnostic("Sent clip \(seg.id.uuidString.prefix(8)) -> \(target.host):\(target.port) (Mac conv \(receipt.conversationID.uuidString.prefix(8)))")
                     } catch {
                         allSegmentsAccepted = false
                         hadFailure = true
@@ -459,39 +604,20 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
                     }
                 }
 
-                // Clean up only the segments whose SHA-256 receipts were confirmed by Mac.
-                // Re-fetch live conversation in case Watch delivered a new segment mid-upload.
-                if !uploadedSegIDs.isEmpty {
-                    if let liveIdx = phoneConversations.firstIndex(where: { $0.id == conv.id }) {
-                        let remainingSegs = phoneConversations[liveIdx].segments.filter { !uploadedSegIDs.contains($0.id) }
-                        if remainingSegs.isEmpty {
-                            if activeTranscriptionConversationID == conv.id {
-                                currentSegmentStopSignal?.trigger()
-                            }
-                            if prioritizedPhoneConversationID == conv.id {
-                                prioritizedPhoneConversationID = nil
-                            }
-                            pendingLanguageOverrides.removeValue(forKey: conv.id)
-                            phoneTranscriptionProgress.removeValue(forKey: conv.id)
-                            phoneConversations.remove(at: liveIdx)
-                            uploadedConversations += 1
-                        } else {
-                            phoneConversations[liveIdx].segments = remainingSegs
-                            phoneConversations[liveIdx].utterances.removeAll { uploadedSegIDs.contains($0.segmentID) }
-                            phoneConversations[liveIdx].transcribedSegmentIDs.subtract(uploadedSegIDs)
-                            phoneConversations[liveIdx].updatedAt = Date()
-                        }
+                if uploadedAnyInConv && allSegmentsAccepted {
+                    uploadedConversations += 1
+                    if conv.reviewStatus == .kept, let macConvID = lastMacConvID {
+                        _ = try? await client.updateReviewStatus(
+                            conversationID: macConvID,
+                            status: .kept,
+                            host: target.host,
+                            port: target.port,
+                            pairingToken: settings.pairingToken
+                        )
                     }
-                    for seg in conv.segments where uploadedSegIDs.contains(seg.id) {
-                        let url = localAudioURL(for: seg)
-                        store.removeSegment(id: seg.id)
-                        try? FileManager.default.removeItem(at: url)
-                    }
-                    savePhoneLibrary()
-                    refreshRelayStats()
                 }
 
-                if !allSegmentsAccepted {
+                if hadFailure {
                     break
                 }
             }
@@ -501,7 +627,7 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
             }
         }
 
-        if phoneConversations.isEmpty {
+        if phoneUnuploadedConversationsCount == 0 {
             pendingAutoUploadToMacRequested = false
         } else if stopSignal.isStopped || hadFailure {
             scheduleBackgroundMacSyncTask()
@@ -510,7 +636,7 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
         if uploadedSegments > 0 {
             let convWord = uploadedConversations == 1 ? "conversation" : "conversations"
             let clipWord = uploadedSegments == 1 ? "clip" : "clips"
-            statusBanner = "Sent \(uploadedConversations) \(convWord) (\(uploadedSegments) \(clipWord)) to \(targetName)"
+            statusBanner = "Sent \(uploadedConversations) \(convWord) (\(uploadedSegments) \(clipWord)) to \(targetName) · keeping iPhone tinyasr until Mac finishes"
             await refreshConversations()
         }
     }
@@ -935,8 +1061,9 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
 
     public func scheduleBackgroundMacSyncTask() {
         guard settings.isSyncConfigured else { return }
-        let hasWork = phoneKeptWaitingCount > 0
-            || ((shouldAutoUploadAllToMac || pendingAutoUploadToMacRequested) && !phoneConversations.isEmpty)
+        let hasWork = !pendingMacDeleteConversationIDs.isEmpty
+            || phoneKeptWaitingCount > 0
+            || ((shouldAutoUploadAllToMac || pendingAutoUploadToMacRequested) && phoneUnuploadedConversationsCount > 0)
         guard hasWork else { return }
         let request = BGProcessingTaskRequest(identifier: Self.backgroundMacSyncTaskIdentifier)
         request.requiresNetworkConnectivity = true
@@ -1014,7 +1141,7 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
         let inBackground = UIApplication.shared.applicationState != .active
         if isNew {
             statusBanner = shouldUploadNow
-                ? "Received clip from Watch — uploading to Mac"
+                ? "Received clip from Watch — transcribing on iPhone & syncing to Mac"
                 : "Received clip from Watch — transcribing on iPhone"
             if inBackground {
                 scheduleBackgroundTranscriptionTask()
@@ -1026,7 +1153,7 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
             }
         }
 
-        if shouldUploadNow && !phoneConversations.isEmpty {
+        if shouldUploadNow && phoneUnuploadedConversationsCount > 0 {
             if inBackground {
                 scheduleBackgroundMacSyncTask()
             }
@@ -1074,29 +1201,72 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
         savePhoneLibrary()
     }
 
-    /// Removes any local on-iPhone conversations whose segments are already safely stored on Mac
-    /// (so Watch -> Mac charger uploads and Watch -> iPhone transfers never create duplicates).
+    private struct PhoneMacSyncState: Codable {
+        var uploadedSegmentIDs: Set<UUID> = []
+        var macConversationIDBySegmentID: [UUID: UUID] = [:]
+        var pendingMacDeleteConversationIDs: Set<UUID> = []
+    }
+
+    private func loadMacSyncState() {
+        guard let data = try? Data(contentsOf: macSyncStateFileURL),
+              let state = try? SyncProtocol.makeJSONDecoder().decode(PhoneMacSyncState.self, from: data) else {
+            return
+        }
+        uploadedToMacSegmentIDs = state.uploadedSegmentIDs
+        macConversationIDBySegmentID = state.macConversationIDBySegmentID
+        pendingMacDeleteConversationIDs = state.pendingMacDeleteConversationIDs
+    }
+
+    private func saveMacSyncState() {
+        let state = PhoneMacSyncState(
+            uploadedSegmentIDs: uploadedToMacSegmentIDs,
+            macConversationIDBySegmentID: macConversationIDBySegmentID,
+            pendingMacDeleteConversationIDs: pendingMacDeleteConversationIDs
+        )
+        guard let data = try? SyncProtocol.makeJSONEncoder().encode(state) else { return }
+        try? data.write(to: macSyncStateFileURL, options: .atomic)
+        LocalNetworkPolicy.excludeFromBackup(url: macSyncStateFileURL)
+    }
+
+    /// Removes local on-iPhone conversations ONLY once Mac's matching Whisper transcription
+    /// has finished (`.completed`). While Mac is still queued or transcribing, the local iPhone
+    /// `tinyasr` copy stays alive and readable so both iPhone and Mac transcription always work.
     private func prunePhoneConversationsAlreadyOnMac() {
-        let macSegmentIDs = Set(conversations.flatMap { $0.segments.map(\.id) })
-        guard !macSegmentIDs.isEmpty else { return }
+        let completedMacSegmentIDs = Set(
+            conversations
+                .filter { $0.transcriptionState == .completed }
+                .flatMap { $0.segments.map(\.id) }
+        )
+        guard !completedMacSegmentIDs.isEmpty else { return }
         var removedCount = 0
         phoneConversations.removeAll { conv in
             guard !conv.segments.isEmpty else { return false }
-            let allOnMac = conv.segments.allSatisfy { macSegmentIDs.contains($0.id) }
-            if allOnMac {
+            let allCompletedOnMac = conv.segments.allSatisfy { completedMacSegmentIDs.contains($0.id) }
+            if allCompletedOnMac {
+                if activeTranscriptionConversationID == conv.id {
+                    currentSegmentStopSignal?.trigger()
+                }
+                if prioritizedPhoneConversationID == conv.id {
+                    prioritizedPhoneConversationID = nil
+                }
+                pendingLanguageOverrides.removeValue(forKey: conv.id)
+                phoneTranscriptionProgress.removeValue(forKey: conv.id)
                 for seg in conv.segments {
+                    uploadedToMacSegmentIDs.remove(seg.id)
+                    macConversationIDBySegmentID.removeValue(forKey: seg.id)
                     let url = localAudioURL(for: seg)
                     store.removeSegment(id: seg.id)
                     try? FileManager.default.removeItem(at: url)
                 }
                 removedCount += 1
             }
-            return allOnMac
+            return allCompletedOnMac
         }
         if removedCount > 0 {
             savePhoneLibrary()
+            saveMacSyncState()
             refreshRelayStats()
-            store.appendDiagnostic("Pruned \(removedCount) local iPhone conversation(s) already synced to Mac")
+            store.appendDiagnostic("Replaced \(removedCount) local iPhone draft(s) with completed Mac Whisper transcript(s)")
         }
     }
 
@@ -1122,6 +1292,10 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
         guard !isLoadingLibrary else { return }
         isLoadingLibrary = true
         defer { isLoadingLibrary = false }
+
+        if !pendingMacDeleteConversationIDs.isEmpty {
+            await drainPendingMacDeletes()
+        }
 
         guard let target = await resolveMacTarget() else {
             libraryError = "Mac app not reachable on local Wi-Fi or Tailscale."
@@ -1282,9 +1456,12 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
     }
 
     public func refreshRelayStats() {
-        let kept = phoneConversations.filter { $0.reviewStatus == .kept }
-        relayQueueCount = kept.reduce(0) { $0 + $1.segments.count }
-        relayQueueBytes = kept.reduce(0) { $0 + $1.totalAudioBytes }
+        let unuploadedKept = phoneConversations
+            .filter { $0.reviewStatus == .kept }
+            .flatMap(\.segments)
+            .filter { !uploadedToMacSegmentIDs.contains($0.id) }
+        relayQueueCount = unuploadedKept.count
+        relayQueueBytes = unuploadedKept.reduce(0) { $0 + $1.fileSizeBytes }
     }
 
     private func resolveReachableMac() async -> DiscoveredMacServer? {
@@ -1523,9 +1700,9 @@ public final class CompanionSyncModel: NSObject, ObservableObject {
         watchStatus = incoming
         Self.saveCachedWatchStatus(incoming)
 
-        if incoming.isCharging && settings.autoSyncWhileCharging && !phoneConversations.isEmpty {
+        if incoming.isCharging && settings.autoSyncWhileCharging && phoneUnuploadedConversationsCount > 0 {
             if !wasCharging {
-                store.appendDiagnostic("Watch charging status received — uploading \(phoneConversations.count) conversation(s) from iPhone -> Mac")
+                store.appendDiagnostic("Watch charging status received — uploading \(phoneUnuploadedConversationsCount) conversation(s) from iPhone -> Mac")
             }
             Task { await self.uploadPhoneConversationsToMac(includeUnreviewed: true) }
         }

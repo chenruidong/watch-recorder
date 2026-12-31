@@ -325,8 +325,8 @@ struct CompanionContentView: View {
                 }
                 .disabled(model.isTranscribingOnPhone)
             }
-            if !model.phoneConversations.isEmpty {
-                Button("Send All to Mac Now (\(model.phoneConversations.count))") {
+            if model.phoneUnuploadedConversationsCount > 0 {
+                Button("Send All to Mac Now (\(model.phoneUnuploadedConversationsCount))") {
                     Task { await model.uploadAllPhoneConversationsToMac() }
                 }
                 .disabled(model.isRelaying)

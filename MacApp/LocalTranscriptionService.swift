@@ -329,57 +329,86 @@ public actor LocalTranscriptionService {
             throw TranscriptionError.cliModelMissing(modelPath)
         }
 
-        return try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .utility).async {
-                let tempDir = fm.temporaryDirectory.appendingPathComponent("WatchRecorder-Whisper-\(UUID().uuidString)", isDirectory: true)
-                defer { try? fm.removeItem(at: tempDir) }
+        let processBox = CancellableProcessBox()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                DispatchQueue.global(qos: .utility).async {
+                    let tempDir = fm.temporaryDirectory.appendingPathComponent("WatchRecorder-Whisper-\(UUID().uuidString)", isDirectory: true)
+                    defer { try? fm.removeItem(at: tempDir) }
 
-                do {
-                    try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
-                    let wavURL = tempDir.appendingPathComponent("audio.wav")
-                    try Self.convertTo16kMonoWAV(source: audioURL, destination: wavURL)
+                    do {
+                        if processBox.isCancelled {
+                            continuation.resume(throwing: CancellationError())
+                            return
+                        }
+                        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+                        let wavURL = tempDir.appendingPathComponent("audio.wav")
+                        try Self.convertTo16kMonoWAV(source: audioURL, destination: wavURL)
 
-                    let outPrefix = tempDir.appendingPathComponent("transcript")
-                    let threads = String(min(6, max(2, ProcessInfo.processInfo.activeProcessorCount / 2)))
-                    let prompt = Self.prompt(for: config.languageMode)
+                        if processBox.isCancelled {
+                            continuation.resume(throwing: CancellationError())
+                            return
+                        }
 
-                    let proc = Process()
-                    proc.qualityOfService = .utility
-                    proc.executableURL = URL(fileURLWithPath: binaryPath)
-                    proc.arguments = [
-                        "-m", modelPath,
-                        "-f", wavURL.path,
-                        "-l", config.languageMode.whisperLanguageArg,
-                        "-oj",
-                        "-of", outPrefix.path,
-                        "-t", threads,
-                        "-p", "1",
-                        "-mc", "32",
-                        "--carry-initial-prompt",
-                        "--prompt", prompt
-                    ]
-                    let stderrPipe = Pipe()
-                    proc.standardOutput = FileHandle.nullDevice
-                    proc.standardError = stderrPipe
+                        let outPrefix = tempDir.appendingPathComponent("transcript")
+                        let threads = String(min(6, max(2, ProcessInfo.processInfo.activeProcessorCount / 2)))
+                        let prompt = Self.prompt(for: config.languageMode)
 
-                    try proc.run()
-                    proc.waitUntilExit()
+                        let proc = Process()
+                        proc.qualityOfService = .utility
+                        proc.executableURL = URL(fileURLWithPath: binaryPath)
+                        proc.arguments = [
+                            "-m", modelPath,
+                            "-f", wavURL.path,
+                            "-l", config.languageMode.whisperLanguageArg,
+                            "-oj",
+                            "-of", outPrefix.path,
+                            "-t", threads,
+                            "-p", "1",
+                            "-mc", "32",
+                            "--carry-initial-prompt",
+                            "--prompt", prompt
+                        ]
+                        let stderrPipe = Pipe()
+                        proc.standardOutput = FileHandle.nullDevice
+                        proc.standardError = stderrPipe
 
-                    let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-                    guard proc.terminationStatus == 0 else {
-                        let msg = String(data: errData, encoding: .utf8) ?? "Exit \(proc.terminationStatus)"
-                        continuation.resume(throwing: TranscriptionError.cliFailed(String(msg.suffix(600))))
-                        return
+                        guard processBox.attach(proc) else {
+                            continuation.resume(throwing: CancellationError())
+                            return
+                        }
+                        defer { processBox.clear() }
+
+                        try proc.run()
+                        proc.waitUntilExit()
+
+                        if processBox.isCancelled {
+                            continuation.resume(throwing: CancellationError())
+                            return
+                        }
+
+                        let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                        guard proc.terminationStatus == 0 else {
+                            let msg = String(data: errData, encoding: .utf8) ?? "Exit \(proc.terminationStatus)"
+                            continuation.resume(throwing: TranscriptionError.cliFailed(String(msg.suffix(600))))
+                            return
+                        }
+
+                        let jsonURL = outPrefix.appendingPathExtension("json")
+                        let jsonData = try Data(contentsOf: jsonURL)
+                        let parsed = try Self.parseWhisperJSON(jsonData, segment: segment, mode: config.languageMode, modelPath: modelPath)
+                        continuation.resume(returning: parsed)
+                    } catch {
+                        if processBox.isCancelled {
+                            continuation.resume(throwing: CancellationError())
+                        } else {
+                            continuation.resume(throwing: error)
+                        }
                     }
-
-                    let jsonURL = outPrefix.appendingPathExtension("json")
-                    let jsonData = try Data(contentsOf: jsonURL)
-                    let parsed = try Self.parseWhisperJSON(jsonData, segment: segment, mode: config.languageMode, modelPath: modelPath)
-                    continuation.resume(returning: parsed)
-                } catch {
-                    continuation.resume(throwing: error)
                 }
             }
+        } onCancel: {
+            processBox.cancel()
         }
     }
 
@@ -705,5 +734,42 @@ public actor LocalTranscriptionService {
         }
         if isCJK(lastScalar) && isCJK(firstScalar) { return false }
         return true
+    }
+}
+
+/// Thread-safe handle allowing Swift Task cancellation to immediately terminate a running `whisper-cli` Process.
+private final class CancellableProcessBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    private var process: Process?
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    func attach(_ proc: Process) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if cancelled { return false }
+        process = proc
+        return true
+    }
+
+    func clear() {
+        lock.lock()
+        process = nil
+        lock.unlock()
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let proc = process
+        lock.unlock()
+        if let proc, proc.isRunning {
+            proc.terminate()
+        }
     }
 }

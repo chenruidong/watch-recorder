@@ -52,14 +52,15 @@ struct TranscriptsListView: View {
     }
 
     private var filteredConversations: [ConversationRecord] {
+        let visible = model.visibleMacConversations
         let base: [ConversationRecord]
         switch filter {
         case .needsReview:
-            base = model.conversations.filter { $0.reviewStatus == .unreviewed }
+            base = visible.filter { $0.reviewStatus == .unreviewed }
         case .kept:
-            base = model.conversations.filter { $0.reviewStatus == .kept }
+            base = visible.filter { $0.reviewStatus == .kept }
         case .all:
-            base = model.conversations
+            base = visible
         }
         return base.filter { ConversationOrganizer.matchesSearch($0, query: searchText) }
     }
@@ -141,9 +142,13 @@ struct TranscriptsListView: View {
                 if let target = pendingDelete {
                     let c = target.conversation
                     if target.source == .phone {
-                        Text("This permanently deletes \"\(c.title)\" and its \(c.segments.count) audio file(s) (\(DurationFormatting.bytes(c.totalAudioBytes))) from your iPhone. It will not be sent to your Mac.")
+                        if model.isUploadedToMac(c) || model.matchingMacConversation(for: c) != nil {
+                            Text("This permanently deletes \"\(c.title)\" (\(DurationFormatting.bytes(c.totalAudioBytes))) from your iPhone, cancels its Mac transcription job, and deletes it from your Mac.")
+                        } else {
+                            Text("This permanently deletes \"\(c.title)\" and its \(c.segments.count) audio file(s) (\(DurationFormatting.bytes(c.totalAudioBytes))) from your iPhone. It will not be sent to your Mac.")
+                        }
                     } else {
-                        Text("This permanently deletes \"\(c.title)\" and its \(c.segments.count) audio file(s) (\(DurationFormatting.bytes(c.totalAudioBytes))) from your Mac.")
+                        Text("This permanently deletes \"\(c.title)\" and its \(c.segments.count) audio file(s) (\(DurationFormatting.bytes(c.totalAudioBytes))) from your Mac (and cancels transcription if running).")
                     }
                 }
             }
@@ -181,7 +186,9 @@ struct TranscriptsListView: View {
                             CompanionConversationRow(
                                 conversation: conversation,
                                 source: .phone,
-                                progress: model.phoneTranscriptionProgress[conversation.id]
+                                progress: model.phoneTranscriptionProgress[conversation.id],
+                                isUploadedToMac: model.isUploadedToMac(conversation),
+                                matchingMacConversation: model.matchingMacConversation(for: conversation)
                             )
                         }
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
@@ -192,7 +199,7 @@ struct TranscriptsListView: View {
                             }
                         }
                         .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                            if conversation.reviewStatus == .unreviewed {
+                            if conversation.reviewStatus == .unreviewed && model.hasUnuploadedSegments(conversation) {
                                 Button {
                                     Task { await model.keepPhoneConversationForMac(id: conversation.id) }
                                 } label: {
@@ -214,7 +221,7 @@ struct TranscriptsListView: View {
                                     .font(.caption2)
                                     .textCase(nil)
                             }
-                        } else if model.settings.isSyncConfigured {
+                        } else if model.settings.isSyncConfigured && model.phoneUnuploadedConversationsCount > 0 {
                             Button {
                                 Task { await model.uploadAllPhoneConversationsToMac() }
                             } label: {
@@ -228,7 +235,7 @@ struct TranscriptsListView: View {
                         }
                     }
                 } footer: {
-                    Text("Watch always transfers here in the background for instant tinyasr transcription. Delete noise here, tap Send All to Mac, or charge Watch/iPhone to auto-send everything to your Mac over Wi-Fi or Tailscale.")
+                    Text("iPhone always transcribes with tinyasr right away while Mac transcribes with Whisper in parallel. Deleting here also cancels and deletes the Mac copy.")
                 }
             }
 
@@ -301,7 +308,13 @@ struct TranscriptsListView: View {
                                     player: player
                                 )
                             } label: {
-                                CompanionConversationRow(conversation: conversation, source: .mac, progress: nil)
+                                CompanionConversationRow(
+                                    conversation: conversation,
+                                    source: .mac,
+                                    progress: nil,
+                                    isUploadedToMac: true,
+                                    matchingMacConversation: nil
+                                )
                             }
                             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                                 Button(role: .destructive) {
@@ -604,6 +617,8 @@ private struct CompanionConversationRow: View {
     let conversation: ConversationRecord
     let source: TranscriptSource
     let progress: PhoneTranscriptionProgress?
+    let isUploadedToMac: Bool
+    let matchingMacConversation: ConversationRecord?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -675,6 +690,9 @@ private struct CompanionConversationRow: View {
                     let pct = Int((progress.overallFraction * 100).rounded())
                     Text("tinyasr \(pct)%")
                         .font(.caption2.monospacedDigit())
+                } else if source == .mac && conversation.segments.count > 1 {
+                    Text("Mac \(conversation.transcribedSegmentIDs.count)/\(conversation.segments.count)")
+                        .font(.caption2.monospacedDigit())
                 } else {
                     Text(source == .phone ? "tinyasr…" : "Transcribing")
                         .font(.caption2)
@@ -687,7 +705,43 @@ private struct CompanionConversationRow: View {
                 .foregroundStyle(.red)
         case .completed:
             if source == .phone {
-                if conversation.reviewStatus == .kept {
+                if let macConv = matchingMacConversation {
+                    switch macConv.transcriptionState {
+                    case .transcribing:
+                        HStack(spacing: 4) {
+                            ProgressView()
+                                .controlSize(.mini)
+                            if macConv.segments.count > 1 {
+                                Text("Mac \(macConv.transcribedSegmentIDs.count)/\(macConv.segments.count)")
+                                    .font(.caption2.monospacedDigit())
+                            } else {
+                                Text("Mac Whisper…")
+                                    .font(.caption2)
+                            }
+                        }
+                        .foregroundStyle(.teal)
+                    case .pending:
+                        Label("Mac queued", systemImage: "laptopcomputer")
+                            .font(.caption2)
+                            .foregroundStyle(.teal)
+                    case .completed:
+                        Label("On Mac", systemImage: "checkmark.circle")
+                            .font(.caption2)
+                            .foregroundStyle(.green)
+                    case .failed:
+                        Text("On iPhone")
+                            .font(.caption2.weight(.medium))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.indigo.opacity(0.15))
+                            .foregroundStyle(.indigo)
+                            .clipShape(Capsule())
+                    }
+                } else if isUploadedToMac {
+                    Label("Sent to Mac", systemImage: "laptopcomputer")
+                        .font(.caption2)
+                        .foregroundStyle(.teal)
+                } else if conversation.reviewStatus == .kept {
                     Label("Queued for Mac", systemImage: "laptopcomputer.and.arrow.down")
                         .font(.caption2)
                         .foregroundStyle(.teal)
@@ -840,9 +894,13 @@ struct TranscriptDetailView: View {
                     Button("Cancel", role: .cancel) {}
                 } message: {
                     if source == .phone {
-                        Text("This permanently deletes the transcript and all \(conversation.segments.count) audio file(s) (\(DurationFormatting.bytes(conversation.totalAudioBytes))) from your iPhone. It will never be sent to your Mac.")
+                        if model.isUploadedToMac(conversation) || model.matchingMacConversation(for: conversation) != nil {
+                            Text("This permanently deletes the transcript and all \(conversation.segments.count) audio file(s) (\(DurationFormatting.bytes(conversation.totalAudioBytes))) from your iPhone, cancels its Mac transcription job, and deletes it from your Mac.")
+                        } else {
+                            Text("This permanently deletes the transcript and all \(conversation.segments.count) audio file(s) (\(DurationFormatting.bytes(conversation.totalAudioBytes))) from your iPhone. It will never be sent to your Mac.")
+                        }
                     } else {
-                        Text("This permanently deletes the transcript and all \(conversation.segments.count) audio file(s) (\(DurationFormatting.bytes(conversation.totalAudioBytes))) from your Mac.")
+                        Text("This permanently deletes the transcript and all \(conversation.segments.count) audio file(s) (\(DurationFormatting.bytes(conversation.totalAudioBytes))) from your Mac (and cancels transcription if running).")
                     }
                 }
             } else {
@@ -1066,6 +1124,10 @@ struct TranscriptDetailView: View {
                                     .foregroundStyle(.secondary)
                                     .monospacedDigit()
                             }
+                        } else if source == .mac && conversation.segments.count > 1 {
+                            Text("Transcribing locally on Mac — \(conversation.transcribedSegmentIDs.count)/\(conversation.segments.count) clips saved…")
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
                         } else {
                             Text(source == .phone ? "Transcribing locally on iPhone (tinyasr)…" : "Transcribing locally on Mac…")
                                 .foregroundStyle(.secondary)
@@ -1164,14 +1226,30 @@ struct TranscriptDetailView: View {
             Divider()
             HStack(spacing: 12) {
                 if source == .phone {
-                    if conversation.reviewStatus == .unreviewed {
+                    if model.isUploadedToMac(conversation) {
+                        let macConv = model.matchingMacConversation(for: conversation)
+                        let label: String = {
+                            if let macConv, case .transcribing = macConv.transcriptionState, macConv.segments.count > 1 {
+                                return "Mac Whisper \(macConv.transcribedSegmentIDs.count)/\(macConv.segments.count)"
+                            }
+                            if let macConv, case .transcribing = macConv.transcriptionState {
+                                return "Mac Whisper Running…"
+                            }
+                            return "On Mac · Queued"
+                        }()
+                        Button {
+                            Task { await model.refreshConversations() }
+                        } label: {
+                            Label(label, systemImage: "laptopcomputer")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.teal)
+                        .disabled(isMutating || model.isLoadingLibrary)
+                    } else if conversation.reviewStatus == .unreviewed {
                         Button {
                             Task {
-                                player.stop()
                                 await model.keepPhoneConversationForMac(id: conversation.id)
-                                if !model.phoneConversations.contains(where: { $0.id == conversation.id }) {
-                                    dismiss()
-                                }
                             }
                         } label: {
                             Label("Send to Mac", systemImage: "laptopcomputer.and.arrow.down")

@@ -71,6 +71,7 @@ public final class ConversationLibraryStore: ObservableObject {
     private var syncServer: LocalSyncServer?
     private var transcriptionQueue: [PendingTranscriptionJob] = []
     private var activeTranscriptionConversationID: UUID?
+    private var activeTranscriptionJobTask: Task<Void, Never>?
     private var transcriptionWorkerTask: Task<Void, Never>?
 
     public init(
@@ -243,6 +244,7 @@ public final class ConversationLibraryStore: ObservableObject {
             LocalNetworkPolicy.excludeFromBackup(url: targetURL)
         }
 
+        let wasActiveID = activeTranscriptionConversationID
         let (conversationID, isNew) = ConversationOrganizer.ingestSegment(
             enriched,
             into: &conversations,
@@ -251,6 +253,10 @@ public final class ConversationLibraryStore: ObservableObject {
                 ? settings.transcription.languageMode.displayName
                 : settings.transcription.localeIdentifier
         )
+        if isNew, wasActiveID == conversationID,
+           let idx = conversations.firstIndex(where: { $0.id == conversationID }) {
+            conversations[idx].transcriptionState = .transcribing
+        }
         saveLibrary()
 
         if isNew {
@@ -311,8 +317,16 @@ public final class ConversationLibraryStore: ObservableObject {
     public func enqueueTranscription(
         conversationID: UUID,
         overrideLanguageMode: TranscriptionLanguageMode? = nil,
-        overrideLocale: String? = nil
+        overrideLocale: String? = nil,
+        forceRestart: Bool = false
     ) {
+        let shouldResetProgress = forceRestart || overrideLanguageMode != nil || overrideLocale != nil
+        if shouldResetProgress, let idx = conversations.firstIndex(where: { $0.id == conversationID }) {
+            conversations[idx].transcribedSegmentIDs = []
+            conversations[idx].utterances = []
+            conversations[idx].updatedAt = Date()
+        }
+
         if let existingIdx = transcriptionQueue.firstIndex(where: { $0.conversationID == conversationID }) {
             if let overrideLanguageMode {
                 transcriptionQueue[existingIdx].overrideLanguageMode = overrideLanguageMode
@@ -320,7 +334,7 @@ public final class ConversationLibraryStore: ObservableObject {
             if let overrideLocale {
                 transcriptionQueue[existingIdx].overrideLocale = overrideLocale
             }
-        } else {
+        } else if activeTranscriptionConversationID != conversationID || shouldResetProgress {
             transcriptionQueue.append(
                 PendingTranscriptionJob(
                     conversationID: conversationID,
@@ -328,6 +342,10 @@ public final class ConversationLibraryStore: ObservableObject {
                     overrideLocale: overrideLocale
                 )
             )
+        }
+
+        if activeTranscriptionConversationID == conversationID && shouldResetProgress {
+            activeTranscriptionJobTask?.cancel()
         }
 
         if let idx = conversations.firstIndex(where: { $0.id == conversationID }) {
@@ -358,11 +376,17 @@ public final class ConversationLibraryStore: ObservableObject {
                 self.conversations[idx].transcriptionState = .transcribing
                 self.saveLibrary()
 
-                await self.runLocalTranscription(
-                    conversationID: job.conversationID,
-                    overrideLanguageMode: job.overrideLanguageMode,
-                    overrideLocale: job.overrideLocale
-                )
+                let jobTask = Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    await self.runLocalTranscription(
+                        conversationID: job.conversationID,
+                        overrideLanguageMode: job.overrideLanguageMode,
+                        overrideLocale: job.overrideLocale
+                    )
+                }
+                self.activeTranscriptionJobTask = jobTask
+                await jobTask.value
+                self.activeTranscriptionJobTask = nil
                 self.activeTranscriptionConversationID = nil
             }
             self.transcriptionWorkerTask = nil
@@ -374,8 +398,7 @@ public final class ConversationLibraryStore: ObservableObject {
         overrideLanguageMode: TranscriptionLanguageMode? = nil,
         overrideLocale: String? = nil
     ) async {
-        guard let convIndex = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
-        let segments = conversations[convIndex].segments.sorted { $0.startedAt < $1.startedAt }
+        guard conversations.contains(where: { $0.id == conversationID }) else { return }
         var config = settings.transcription
         if let overrideLanguageMode {
             config.languageMode = overrideLanguageMode
@@ -385,37 +408,73 @@ public final class ConversationLibraryStore: ObservableObject {
             config.localeIdentifier = overrideLocale
         }
 
-        var collectedUtterances: [TranscriptUtterance] = []
-        var detectedLabel = config.languageMode.displayName
+        var lastDetectedLabel = config.languageMode.displayName
         do {
-            for segment in segments {
+            while !Task.isCancelled {
+                guard let idx = conversations.firstIndex(where: { $0.id == conversationID }) else {
+                    // Conversation was deleted while transcribing.
+                    return
+                }
+                guard let segment = conversations[idx].pendingSegmentsForTranscription.first else {
+                    break
+                }
+
                 let url = audioURL(for: segment)
-                guard fm.fileExists(atPath: url.path) else { continue }
+                guard fm.fileExists(atPath: url.path) else {
+                    conversations[idx].transcribedSegmentIDs.insert(segment.id)
+                    saveLibrary()
+                    continue
+                }
+
                 let outcome = try await transcriber.transcribeSegment(
                     audioURL: url,
                     segment: segment,
                     config: config
                 )
-                collectedUtterances.append(contentsOf: outcome.utterances)
-                detectedLabel = outcome.detectedLanguageLabel
+
+                if Task.isCancelled { return }
+                guard let postIdx = conversations.firstIndex(where: { $0.id == conversationID }) else {
+                    return
+                }
+
+                // Incrementally merge and checkpoint after every single clip so long conversations
+                // stream live to both Mac and iPhone UI and resume cleanly without losing work.
+                conversations[postIdx].utterances.removeAll { $0.segmentID == segment.id }
+                conversations[postIdx].utterances.append(contentsOf: outcome.utterances)
+                conversations[postIdx].utterances.sort { $0.absoluteStart < $1.absoluteStart }
+                conversations[postIdx].transcribedSegmentIDs.insert(segment.id)
+                lastDetectedLabel = outcome.detectedLanguageLabel
+                conversations[postIdx].languageIdentifier = lastDetectedLabel
+                conversations[postIdx].updatedAt = Date()
+                if !conversations[postIdx].isCustomTitle, !conversations[postIdx].utterances.isEmpty {
+                    conversations[postIdx].title = ConversationOrganizer.generateTitle(
+                        startedAt: conversations[postIdx].startedAt,
+                        utterances: conversations[postIdx].utterances
+                    )
+                }
+                saveLibrary()
             }
 
-            collectedUtterances.sort { $0.absoluteStart < $1.absoluteStart }
-
+            if Task.isCancelled { return }
             guard let latestIndex = conversations.firstIndex(where: { $0.id == conversationID }) else { return }
-            conversations[latestIndex].utterances = collectedUtterances
             conversations[latestIndex].transcriptionState = .completed
-            conversations[latestIndex].languageIdentifier = detectedLabel
+            if conversations[latestIndex].utterances.isEmpty && conversations[latestIndex].languageIdentifier.isEmpty {
+                conversations[latestIndex].languageIdentifier = lastDetectedLabel
+            }
             conversations[latestIndex].updatedAt = Date()
             if !conversations[latestIndex].isCustomTitle {
                 conversations[latestIndex].title = ConversationOrganizer.generateTitle(
                     startedAt: conversations[latestIndex].startedAt,
-                    utterances: collectedUtterances
+                    utterances: conversations[latestIndex].utterances
                 )
             }
             saveLibrary()
-            appendLog("Transcribed locally (\(detectedLabel)): \"\(conversations[latestIndex].title)\" (\(collectedUtterances.count) lines)")
+            appendLog("Transcribed locally (\(conversations[latestIndex].languageIdentifier)): \"\(conversations[latestIndex].title)\" (\(conversations[latestIndex].utterances.count) lines)")
+        } catch is CancellationError {
+            // Cancelled intentionally because conversation was deleted or restarted.
+            return
         } catch {
+            if Task.isCancelled { return }
             if let latestIndex = conversations.firstIndex(where: { $0.id == conversationID }) {
                 conversations[latestIndex].transcriptionState = .failed(error.localizedDescription)
                 conversations[latestIndex].updatedAt = Date()
@@ -475,9 +534,14 @@ public final class ConversationLibraryStore: ObservableObject {
     }
 
     /// Permanently deletes the conversation AND all of its local audio files on disk.
+    /// If the conversation is currently transcribing, cancels its active job (`whisper-cli`) immediately.
     @discardableResult
     public func deleteConversation(id: UUID, source: String? = nil) -> Bool {
         transcriptionQueue.removeAll { $0.conversationID == id }
+        let cancelledActive = (activeTranscriptionConversationID == id)
+        if cancelledActive {
+            activeTranscriptionJobTask?.cancel()
+        }
         guard let idx = conversations.firstIndex(where: { $0.id == id }) else { return false }
         let removed = conversations.remove(at: idx)
         for segment in removed.segments {
@@ -486,7 +550,8 @@ public final class ConversationLibraryStore: ObservableObject {
         }
         saveLibrary()
         let suffix = source.map { " (from \($0))" } ?? ""
-        appendLog("Deleted conversation \"\(removed.title)\" and \(removed.segments.count) audio file(s)\(suffix)")
+        let cancelNote = cancelledActive ? " and cancelled active transcription" : ""
+        appendLog("Deleted conversation \"\(removed.title)\" (\(removed.segments.count) audio file(s))\(cancelNote)\(suffix)")
         return true
     }
 

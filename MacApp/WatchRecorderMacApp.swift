@@ -238,7 +238,7 @@ struct MacContentView: View {
                                         }
                                     }
                                     Button("Re-transcribe Locally") {
-                                        store.enqueueTranscription(conversationID: conversation.id)
+                                        store.enqueueTranscription(conversationID: conversation.id, forceRestart: true)
                                     }
                                     Divider()
                                     Button("Delete Permanently", role: .destructive) {
@@ -393,8 +393,13 @@ struct ConversationRowView: View {
             HStack(spacing: 4) {
                 ProgressView()
                     .controlSize(.mini)
-                Text("Transcribing")
-                    .font(.caption2)
+                if conversation.segments.count > 1 {
+                    Text("\(conversation.transcribedSegmentIDs.count)/\(conversation.segments.count)")
+                        .font(.caption2.monospacedDigit())
+                } else {
+                    Text("Transcribing")
+                        .font(.caption2)
+                }
             }
             .foregroundStyle(.blue)
         case .failed:
